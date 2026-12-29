@@ -50,6 +50,8 @@
 `define EXCEPTION_PF        8'd14
 `define EXCEPTION_AC        8'd17
 `define EXCEPTION_MC        8'd18
+// x87 unmasked exception (INT 16, x86 "MF" / floating-point exception)
+`define EXCEPTION_FPU       8'd16
 
 //------------------------------------------------------------------------------
 
@@ -68,6 +70,10 @@
 //------------------------------------------------------------------------------
 
 `define CPUID_MODEL_FAMILY_STEPPING     32'h0000045B
+// With the OSD "80487 FPU: On" (fpu_enable) the core is an 80486DX: CPUID leaf 1 gives the
+// 486DX signature and the FPU feature bit; with it Off the stock identity (no FPU) stays.
+`define CPUID_486DX_MODEL_FAMILY_STEPPING   32'h00000415
+`define CPUID_FEAT_FPU                      32'h00000001
 
 `define MC_PARAM_1_FLAG_NO_WRITE                13'd1
 `define MC_PARAM_1_FLAG_NO_WRITE_BIT            19

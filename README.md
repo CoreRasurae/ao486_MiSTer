@@ -35,10 +35,16 @@ The default core speed is set to 90Mhz with both L1 and L2 caches enabled.  This
 Optionally you can use the sysctl.exe program to automatically change these settings before launching your game.  This is especially useful for batch scripts where you want to change those options and then set it back after the game exits.
 
 Core options under Hardware:
-* CPU Clock: 15MHz, 30Mhz, 56MHz, 90Mhz (90MHz)
+* CPU Clock: 90MHz, 15MHz, 30MHz, 56MHz, 47MHz (90MHz)
+* Overclock: Off, 100Mhz (Off)
+* 80487 FPU: On, Off (On) - Off behaves as a 486SX
 * L1 Cache: On, Off (On)
 * L2 Cache: On, Off (On)
 * RAM Size: 256MB, 16MB (256MB)
+
+The 80487 runs on the full CPU clock up to 47 MHz and on half the CPU clock above
+(90 / 100 / 56 MHz: 45 / 50 / 28 MHz) - on the Cyclone V it closes 47.4 MHz inside the
+core.  There is no OSD option for this.
 
 Optional programs and drivers:  https://github.com/MiSTer-devel/ao486_MiSTer/tree/master/releases/drv
 * MISTERFB.DRV/INF: Windows Video Driver

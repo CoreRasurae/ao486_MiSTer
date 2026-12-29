@@ -4,6 +4,7 @@
 
 `define CMDEX_WAIT_STEP_0       4'd0
 `define CMDEX_ESC_STEP_0        4'd1
+`define CMDEX_ESC_STEP_1        4'd2
 </defines>
 
 <decode>
@@ -20,6 +21,21 @@ SET(dec_cmdex, `CMDEX_ESC_STEP_0);
 SET(consume_modregrm_one);
 </decode>
 
+<read>
+IF(rd_cmd == `CMD_fpu && rd_cmdex == `CMDEX_ESC_STEP_0);
+
+    IF(rd_modregrm_mod != 2'b11);
+
+        IF(rd_mutex_busy_memory); SET(rd_waiting);
+        ELSE();
+            SET(rd_src_is_memory);
+            SET(read_virtual);
+            IF(~(read_for_rd_ready)); SET(rd_waiting); ENDIF();
+        ENDIF();
+    ENDIF();
+ENDIF();
+</read>
+
 <execute>
 IF(exe_cmd == `CMD_fpu && exe_cmdex == `CMDEX_ESC_STEP_0);
 
@@ -28,4 +44,25 @@ IF(exe_cmd == `CMD_fpu && exe_cmdex == `CMDEX_ESC_STEP_0);
         SET(exe_trigger_nm_fault); //exception NM(0)
     ENDIF();
 ENDIF();
+
+IF(fpu_enable && exe_cmd == `CMD_fpu && exe_cmdex == `CMDEX_WAIT_STEP_0 && cr0_mp && cr0_ts);
+    SET(exe_waiting);
+    SET(exe_trigger_nm_fault); //exception NM(0): FWAIT with MP=1 && TS=1
+ENDIF();
 </execute>
+
+<execute>
+IF(exe_cmd == `CMD_fpu && exe_cmdex == `CMDEX_ESC_STEP_0 && ~(cr0_em || cr0_ts) && fpu_enable);
+    SET(exe_waiting);            // placeholder; real hold is exe_waiting_fpu
+ENDIF();
+</execute>
+
+<write>
+IF(wr_cmd == `CMD_fpu);
+    // FSTSW AX (DF E0): EAX[15:0] <- FPU result port (status word; FFFFh when
+    // the FPU is disabled)
+    IF(wr_decoder[15:8] == 8'hE0 && wr_decoder[2:0] == 3'b111);
+        SAVE(eax, { eax[31:16], wr_fpu_result[15:0] });
+    ENDIF();
+ENDIF();
+</write>

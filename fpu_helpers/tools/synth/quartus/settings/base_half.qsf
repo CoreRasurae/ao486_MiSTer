@@ -1,0 +1,5 @@
+# ---- default (speed) mapping + half clock
+set_global_assignment -name TOP_LEVEL_ENTITY fpu80487_half
+set_global_assignment -name VERILOG_FILE "@TOP@/fpu80487_half.v"
+set_global_assignment -name VERILOG_FILE "@RTL@/../fpu_clk_div.v"
+set_instance_assignment -name VIRTUAL_PIN ON -to half

@@ -1,0 +1,6 @@
+# ---- area: synthesis for area, no duplication / retiming for speed - MEASURED, NOT KEPT (the owner kept the git HEAD speed build in ao486.qsf; the FPU's ALMs come out of its RTL instead)
+set_global_assignment -name OPTIMIZATION_TECHNIQUE AREA
+set_global_assignment -name PHYSICAL_SYNTHESIS_REGISTER_DUPLICATION OFF
+set_global_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING OFF
+set_global_assignment -name ROUTER_REGISTER_DUPLICATION OFF
+set_global_assignment -name ROUTER_LCELL_INSERTION_AND_LOGIC_DUPLICATION OFF

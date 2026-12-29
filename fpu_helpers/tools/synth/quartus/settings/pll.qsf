@@ -1,0 +1,9 @@
+# ---- the FPU on its own PLL clock (measurement of the "DLL at the FPU clock input" idea):
+# same mapping as `area`, top fpu80487_pll (ALTPLL x9/5 normal mode + ALTCLKCTRL in front of fpu80487)
+set_global_assignment -name OPTIMIZATION_TECHNIQUE AREA
+set_global_assignment -name PHYSICAL_SYNTHESIS_REGISTER_DUPLICATION OFF
+set_global_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING OFF
+set_global_assignment -name ROUTER_REGISTER_DUPLICATION OFF
+set_global_assignment -name ROUTER_LCELL_INSERTION_AND_LOGIC_DUPLICATION OFF
+set_global_assignment -name TOP_LEVEL_ENTITY fpu80487_pll
+set_global_assignment -name VERILOG_FILE "@TOP@/fpu80487_pll.v"

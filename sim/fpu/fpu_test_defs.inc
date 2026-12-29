@@ -1,0 +1,12 @@
+%define M32A    0x2100
+%define M32B    0x2104
+%define M64A    0x2110
+%define M64B    0x2118
+%define M80A    0x2120
+%define R32     0x2200
+%define R64     0x2208
+%define R80     0x2210
+%define I32RES  0x2140
+%define I64RES  0x2148
+%define SWORD   0x2220
+%define MAGIC   0x2224

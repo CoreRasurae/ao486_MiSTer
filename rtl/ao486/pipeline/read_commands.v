@@ -61,6 +61,7 @@ module read_commands(
     
     input       [1:0]   cpl,
     input               cr0_pg,
+    input               fpu_esc_run,
     
     input               real_mode,
     input               v8086_mode,
@@ -173,6 +174,8 @@ module read_commands(
     
     output              read_length_word,
     output              read_length_dword,
+    output              rd_fpu_qword_read,
+    output              rd_fpu_dword_read,
     
     input               read_for_rd_ready,
     input               write_virtual_check_ready,

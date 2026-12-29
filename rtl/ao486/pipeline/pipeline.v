@@ -30,6 +30,10 @@ module pipeline(
     input           clk,
     input           rst_n,
     
+    // 80487 FPU
+    input           fpu_enable,
+    input           fpu_clk,
+    
     //to memory
     output              pr_reset,
     output              rd_reset,
@@ -125,6 +129,7 @@ module pipeline(
     output              exe_load_seg_ss_fault,
     output              exe_load_seg_np_fault,
     output              exe_div_exception,
+    output              exe_fpu_exception,
     
     //wr exception
     output              wr_debug_init,
@@ -678,6 +683,39 @@ wire [31:0] rd_extra_wire;
 wire [31:0] rd_linear;
 wire [3:0]  rd_debug_read;
 wire [31:0] src_wire;
+wire [63:0] rd_fpu_operand;
+wire [2:0]  rd_prefix_group_2_seg;
+wire        rd_fpu_aux_wr;
+wire [3:0]  rd_fpu_aux_addr;
+wire [79:0] rd_fpu_aux_wdata;
+wire        rd_fpu_fcs_we;
+wire [15:0] rd_fpu_fcs_val;
+wire        rd_fpu_fds_we;
+wire [15:0] rd_fpu_fds_val;
+wire [15:0] exe_fpu_cw;
+wire [15:0] exe_fpu_sw;
+wire [15:0] exe_fpu_tw;
+wire [10:0] exe_fpu_fop;
+wire [31:0] exe_fpu_ip;
+wire [31:0] exe_fpu_dp;
+wire [15:0] exe_fpu_fcs;
+wire [15:0] exe_fpu_fds;
+wire [79:0] exe_fpu_aux_rdata;
+wire        wr_fpu_aux_wr;
+wire [3:0]  wr_fpu_aux_addr;
+wire [79:0] wr_fpu_aux_wdata;
+wire [3:0]  wr_fpu_aux_raddr;
+wire        wr_fpu_clr_seg;
+wire        wr_fpu_env_busy;
+wire        exe_fpu_cmd_inflight;
+wire        exe_fpu_aux_q_empty;
+wire        wr_fpu_launch_ok;
+wire        fpu_issue_ok = exe_fpu_aux_q_empty;
+// ESC memory cycles run whenever no #NM is pending (CR0.EM / CR0.TS).  With
+// the FPU disabled (486SX without a coprocessor) the CPU itself performs the
+// memory cycles of the ESC instruction - operand loads, and stores with an
+// all-ones coprocessor data bus - exactly as when the FPU is present.
+wire        fpu_esc_run = ~(cr0_em) && ~(cr0_ts);
 wire [31:0] dst_wire;
 wire [31:0] rd_address_effective;
 
@@ -738,6 +776,17 @@ read read_inst(
     .iopl                          (iopl),                          //input [1:0]
     
     .cr0_pg                        (cr0_pg),                        //input
+    .fpu_esc_run                    (fpu_esc_run),                    //input
+    .fpu_tw                        (exe_fpu_tw),                    //input [15:0]
+    .rd_fpu_aux_q_empty            (exe_fpu_aux_q_empty),            //input
+    .rd_fpu_aux_wr                 (rd_fpu_aux_wr),                 //output
+    .rd_fpu_aux_addr               (rd_fpu_aux_addr),               //output [3:0]
+    .rd_fpu_aux_wdata              (rd_fpu_aux_wdata),              //output [79:0]
+    .rd_fpu_fcs_we                 (rd_fpu_fcs_we),                 //output
+    .rd_fpu_fcs_val                (rd_fpu_fcs_val),                //output [15:0]
+    .rd_fpu_fds_we                 (rd_fpu_fds_we),                 //output
+    .rd_fpu_fds_val                (rd_fpu_fds_val),                //output [15:0]
+    .rd_prefix_group_2_seg_out     (rd_prefix_group_2_seg),         //output [2:0]
     
     .real_mode                     (real_mode),                     //input
     .v8086_mode                    (v8086_mode),                    //input
@@ -857,6 +906,7 @@ read read_inst(
     .rd_linear                     (rd_linear),                     //output [31:0]
     .rd_debug_read                 (rd_debug_read),                 //output [3:0]
     .src_wire                      (src_wire),                      //output [31:0]
+    .rd_fpu_operand                (rd_fpu_operand),                //output [63:0]
     .dst_wire                      (dst_wire),                      //output [31:0]
     .rd_address_effective          (rd_address_effective)           //output [31:0]
 );
@@ -904,12 +954,33 @@ wire [31:0] src_final;
 wire [31:0] dst_final;
 wire        exe_mult_overflow;
 wire [31:0] exe_stack_offset;
+wire [31:0] exe_fpu_result;
+wire [79:0] exe_fpu_result80;
+wire        exe_fpu_busy;
 
 execute execute_inst(
     .clk                (clk),
     .rst_n              (rst_n),
     
     .exe_reset          (exe_reset),    //input
+    .fpu_clk            (fpu_clk),          //input
+    .fpu_enable         (fpu_enable),   //input
+    .rd_fpu_operand     (rd_fpu_operand), //input [63:0]
+    .rd_prefix_group_2_seg (rd_prefix_group_2_seg), //input [2:0]
+    .rd_fpu_aux_wr      (rd_fpu_aux_wr),   //input
+    .rd_fpu_aux_addr    (rd_fpu_aux_addr), //input [3:0]
+    .rd_fpu_aux_wdata   (rd_fpu_aux_wdata),//input [79:0]
+    .rd_fpu_fcs_we      (rd_fpu_fcs_we),   //input
+    .rd_fpu_fcs_val     (rd_fpu_fcs_val),  //input [15:0]
+    .rd_fpu_fds_we      (rd_fpu_fds_we),   //input
+    .rd_fpu_fds_val     (rd_fpu_fds_val),  //input [15:0]
+    .wr_fpu_aux_wr      (wr_fpu_aux_wr),   //input
+    .wr_fpu_aux_addr    (wr_fpu_aux_addr), //input [3:0]
+    .wr_fpu_aux_wdata   (wr_fpu_aux_wdata),//input [79:0]
+    .wr_fpu_aux_raddr   (wr_fpu_aux_raddr),//input [3:0]
+    .wr_fpu_clr_seg     (wr_fpu_clr_seg),  //input
+    .wr_fpu_env_busy    (wr_fpu_env_busy), //input
+    .wr_fpu_launch_ok   (wr_fpu_launch_ok),//input
     
     //general input
     .eax                           (eax),                           //input [31:0]
@@ -1073,6 +1144,7 @@ execute execute_inst(
     .exe_load_seg_ss_fault         (exe_load_seg_ss_fault),         //output
     .exe_load_seg_np_fault         (exe_load_seg_np_fault),         //output
     .exe_div_exception             (exe_div_exception),             //output
+    .exe_fpu_exception             (exe_fpu_exception),             //output
     
     .exe_error_code                (exe_error_code),                //output [15:0]
     
@@ -1135,6 +1207,20 @@ execute execute_inst(
     .exe_result2                   (exe_result2),                   //output [31:0]
     .exe_result_push               (exe_result_push),               //output [31:0]
     .exe_result_signals            (exe_result_signals),            //output [4:0]
+    .exe_fpu_result                (exe_fpu_result),                //output [31:0]
+    .exe_fpu_result80              (exe_fpu_result80),              //output [79:0]
+    .exe_fpu_cw                    (exe_fpu_cw),                    //output [15:0]
+    .exe_fpu_sw                    (exe_fpu_sw),                    //output [15:0]
+    .exe_fpu_tw                    (exe_fpu_tw),                    //output [15:0]
+    .exe_fpu_fop                   (exe_fpu_fop),                   //output [10:0]
+    .exe_fpu_ip                    (exe_fpu_ip),                    //output [31:0]
+    .exe_fpu_dp                    (exe_fpu_dp),                    //output [31:0]
+    .exe_fpu_fcs                   (exe_fpu_fcs),                   //output [15:0]
+    .exe_fpu_fds                   (exe_fpu_fds),                   //output [15:0]
+    .exe_fpu_aux_rdata             (exe_fpu_aux_rdata),             //output [79:0]
+    .exe_fpu_busy                  (exe_fpu_busy),                  //output
+    .exe_fpu_cmd_inflight          (exe_fpu_cmd_inflight),          //output
+    .exe_fpu_aux_q_empty           (exe_fpu_aux_q_empty),           //output
     .exe_arith_index               (exe_arith_index),               //output [3:0]
     .exe_arith_sub_carry           (exe_arith_sub_carry),           //output
     .exe_arith_add_carry           (exe_arith_add_carry),           //output
@@ -1180,6 +1266,28 @@ write write_inst(
     //pipeline input
     .exe_buffer                    (exe_buffer),                    //input [31:0]
     .exe_buffer_shifted            (exe_buffer_shifted),            //input [463:0]
+    .fpu_issue_ok                   (fpu_issue_ok),                   //input
+    .fpu_enable                    (fpu_enable),                    //input
+    .wr_fpu_result                 (exe_fpu_result),                //input [31:0]
+    .wr_fpu_result80               (exe_fpu_result80),              //input [79:0]
+    .fpu_busy                      (exe_fpu_busy),                  //input
+    .fpu_cmd_inflight              (exe_fpu_cmd_inflight),          //input
+    .wr_fpu_launch_ok              (wr_fpu_launch_ok),              //output
+    .fpu_cw                        (exe_fpu_cw),                    //input [15:0]
+    .fpu_sw                        (exe_fpu_sw),                    //input [15:0]
+    .fpu_tw                        (exe_fpu_tw),                    //input [15:0]
+    .fpu_fop                       (exe_fpu_fop),                   //input [10:0]
+    .fpu_ip                        (exe_fpu_ip),                    //input [31:0]
+    .fpu_dp                        (exe_fpu_dp),                    //input [31:0]
+    .fpu_fcs                       (exe_fpu_fcs),                   //input [15:0]
+    .fpu_fds                       (exe_fpu_fds),                   //input [15:0]
+    .fpu_aux_rdata                 (exe_fpu_aux_rdata),             //input [79:0]
+    .wr_fpu_aux_wr                 (wr_fpu_aux_wr),                 //output
+    .wr_fpu_aux_addr               (wr_fpu_aux_addr),               //output [3:0]
+    .wr_fpu_aux_wdata              (wr_fpu_aux_wdata),              //output [79:0]
+    .wr_fpu_aux_raddr              (wr_fpu_aux_raddr),              //output [3:0]
+    .wr_fpu_clr_seg                (wr_fpu_clr_seg),                //output
+    .wr_fpu_env_busy               (wr_fpu_env_busy),               //output
     
     .dr6_bd_set                    (dr6_bd_set),                    //input
     
@@ -1393,7 +1501,7 @@ write write_inst(
     .exe_dst_is_implicit_reg       (exe_dst_is_implicit_reg),       //input
     .exe_linear                    (exe_linear),                    //input [31:0]
     .exe_debug_read                (exe_debug_read),                //input [3:0]
-    .exe_result                    (exe_result),                    //input [31:0]
+    .exe_result                    ((fpu_enable && exe_cmd == `CMD_fpu) ? exe_fpu_result : exe_result), //input [31:0]
     .exe_result2                   (exe_result2),                   //input [31:0]
     .exe_result_push               (exe_result_push),               //input [31:0]
     .exe_result_signals            (exe_result_signals),            //input [4:0]

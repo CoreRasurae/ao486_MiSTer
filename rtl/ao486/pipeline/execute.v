@@ -32,6 +32,28 @@ module execute(
     
     input               exe_reset,
     
+    // FPU (80487) control/context
+    input               fpu_enable,
+    // 80487 clock (fpu_clk_div.v): clk, or clk / 2.  The CPU side never looks at the
+    // ratio - the interface is the handshake of fpu_link.v.
+    input               fpu_clk,
+    input       [63:0]  rd_fpu_operand,
+    input       [2:0]   rd_prefix_group_2_seg,
+    input               rd_fpu_aux_wr,
+    input       [3:0]   rd_fpu_aux_addr,
+    input       [79:0]  rd_fpu_aux_wdata,
+    input               rd_fpu_fcs_we,
+    input       [15:0]  rd_fpu_fcs_val,
+    input               rd_fpu_fds_we,
+    input       [15:0]  rd_fpu_fds_val,
+    input               wr_fpu_aux_wr,
+    input       [3:0]   wr_fpu_aux_addr,
+    input       [79:0]  wr_fpu_aux_wdata,
+    input       [3:0]   wr_fpu_aux_raddr,
+    input               wr_fpu_clr_seg,
+    input               wr_fpu_env_busy,
+    input               wr_fpu_launch_ok,
+    
     //general input
     input       [31:0]  eax,
     input       [31:0]  ecx,
@@ -198,6 +220,10 @@ module execute(
     output              exe_load_seg_ss_fault,
     output              exe_load_seg_np_fault,
     output              exe_div_exception,
+    output              exe_fpu_exception,
+    output              exe_fpu_busy,
+    output              exe_fpu_cmd_inflight,
+    output              exe_fpu_aux_q_empty,   // no auxiliary write waits for the FPU (the write stage's issue gate)
     
     output      [15:0]  exe_error_code,
     
@@ -262,6 +288,17 @@ module execute(
     output      [31:0]  exe_result2,
     output      [31:0]  exe_result_push,
     output      [4:0]   exe_result_signals,
+    output      [31:0]  exe_fpu_result,
+    output      [79:0]  exe_fpu_result80,
+    output      [15:0]  exe_fpu_cw,
+    output      [15:0]  exe_fpu_sw,
+    output      [15:0]  exe_fpu_tw,
+    output      [10:0]  exe_fpu_fop,
+    output      [31:0]  exe_fpu_ip,
+    output      [31:0]  exe_fpu_dp,
+    output reg  [15:0]  exe_fpu_fcs,
+    output reg  [15:0]  exe_fpu_fds,
+    output      [79:0]  exe_fpu_aux_rdata,
     
     output      [3:0]   exe_arith_index,
     
@@ -315,7 +352,10 @@ wire exe_eip_from_glob_param_2_16bit;
 
 //------------------------------------------------------------------------------
 
-assign exe_ready = ~(exe_reset) && ~(exe_waiting) && exe_cmd != `CMD_NULL && ~(wr_busy);
+// FPU command in flight (fpu_glue)
+wire exe_waiting_fpu;
+
+assign exe_ready = ~(exe_reset) && ~(exe_waiting) && ~(exe_waiting_fpu) && exe_cmd != `CMD_NULL && ~(wr_busy);
 
 assign exe_busy = exe_waiting || (exe_ready == `FALSE && exe_cmd != `CMD_NULL);
 
@@ -334,6 +374,8 @@ assign rd_eip_next_sum =
 reg         exe_is_8bit;
 reg [7:0]   exe_modregrm_imm;
 reg [31:0]  exe_extra;
+reg [63:0]  exe_fpu_operand_r;
+reg [2:0]   exe_prefix_group_2_seg;
 reg [31:0]  src;
 reg [31:0]  dst;
 reg [31:0]  exe_address_effective;
@@ -360,6 +402,8 @@ always @(posedge clk) begin if(rst_n == 1'b0) exe_extra                <= 32'd0;
 always @(posedge clk) begin if(rst_n == 1'b0) exe_linear               <= 32'd0;     else if(e_load) exe_linear               <= rd_linear;               end
 always @(posedge clk) begin if(rst_n == 1'b0) exe_debug_read           <= 4'd0;      else if(e_load) exe_debug_read           <= rd_debug_read;           end
 always @(posedge clk) begin if(rst_n == 1'b0) src                      <= 32'd0;     else if(e_load) src                      <= src_wire;                end
+always @(posedge clk) begin if(rst_n == 1'b0) exe_fpu_operand_r        <= 64'd0;     else if(e_load) exe_fpu_operand_r        <= rd_fpu_operand;          end
+always @(posedge clk) begin if(rst_n == 1'b0) exe_prefix_group_2_seg   <= 3'd3;      else if(e_load) exe_prefix_group_2_seg   <= rd_prefix_group_2_seg;   end
 always @(posedge clk) begin if(rst_n == 1'b0) dst                      <= 32'd0;     else if(e_load) dst                      <= dst_wire;                end
 always @(posedge clk) begin if(rst_n == 1'b0) exe_address_effective    <= 32'd0;     else if(e_load) exe_address_effective    <= rd_address_effective;    end
 always @(posedge clk) begin if(rst_n == 1'b0) exe_eip_next_sum         <= 32'd0;     else if(e_load) exe_eip_next_sum         <= rd_eip_next_sum;         end
@@ -578,11 +622,285 @@ execute_divide execute_divide_inst(
 
 //------------------------------------------------------------------------------
 
+// 80487 FPU: glue + core.  The FPU core is single-clock (the frozen port
+// contract has no separate FPU clock); it runs on fpu_clk (fpu_clk_div.v) and
+// is talked to through the handshake of fpu_link.v.
+wire        fpu_cmd_req;       // launch request (fpu_glue.v) -> fpu_link.v
+wire        fpu_cmd_start;     // fpu_link.v -> 80487
+wire        fpu_aux_wr;        // fpu_link.v -> 80487: one FPU cycle per write request
+wire        fpu_cmd_inflight;
+wire [10:0] fpu_cmd_fop;
+wire [79:0] fpu_cmd_operand;
+wire [31:0] fpu_cmd_ip;
+wire [31:0] fpu_cmd_dp;
+wire        fpu_busy;
+wire        fpu_done;
+wire [79:0] fpu_result;
+wire        fpu_irq;
+wire [31:0] fpu_result32;
+// effective availability: the OSD enable AND CR0.EM/TS must all allow the
+// FPU.  State-image ops (FLDENV D9/4, FNSTENV D9/6, FRSTOR DD/4, FNSAVE DD/6)
+// are orchestrated by read/write over fpu80487's aux port rather than via
+// cmd_start.
+wire        exe_fpu_env_op = (exe_cmd == `CMD_fpu) && (exe_cmdex == `CMDEX_ESC_STEP_0) &&
+                             (exe_decoder[15:14] != 2'b11) &&
+                             (exe_decoder[13:11] == 3'd4 || exe_decoder[13:11] == 3'd6) &&
+                             (exe_decoder[2:0] == 3'b001 || exe_decoder[2:0] == 3'b101);
+wire        exe_fpu_usable = fpu_enable && ~(cr0_em) && ~(cr0_ts);
+wire        fpu_glue_waiting;
+// Holds for every ESC instruction that reaches execute without a pending #NM,
+// with or without an FPU: the write stage may still be streaming a state
+// image out (FNSTENV / FNSAVE also run in the 486SX mode), and a state-image
+// load must not start while the FPU is busy
+// ... and (half clock) until every auxiliary write of a state-image load has been
+// taken by the FPU: the queue of the auxiliary write adapter below may still hold the
+// last writes of a FLDENV / FRSTOR / FLDCW when its sequencer is done.
+wire fpu_aux_q_empty;
+assign exe_waiting_fpu  = fpu_glue_waiting |
+                          ((exe_cmd == `CMD_fpu) && (exe_cmdex == `CMDEX_ESC_STEP_0) && ~(cr0_em) && ~(cr0_ts) &&
+                           (wr_fpu_env_busy || (exe_fpu_env_op && fpu_busy) || ~fpu_aux_q_empty));
+assign exe_fpu_result   = fpu_result[31:0];
+assign exe_fpu_result80 = fpu_result;
+assign exe_fpu_busy     = fpu_busy;
+assign exe_fpu_cmd_inflight = fpu_cmd_inflight;
+// unmasked FPU exception -> INT 16 (MF) when CR0.NE=1 on completion, or on
+// FWAIT (9B) whenever an unmasked FPU exception is pending.
+assign exe_fpu_exception = fpu_enable &
+    ( (cr0_ne & fpu_irq & fpu_done) |
+      (exe_cmd == `CMD_fpu && exe_cmdex == `CMDEX_WAIT_STEP_0 && fpu_irq && ~(cr0_mp && cr0_ts)) );
+
+// Track FPU instruction CS and data operand segment selector (for FNSTENV/FNSAVE)
+wire [15:0] exe_fpu_seg_sel =
+    (exe_prefix_group_2_seg == 3'd0) ? es :
+    (exe_prefix_group_2_seg == 3'd1) ? cs :
+    (exe_prefix_group_2_seg == 3'd2) ? ss :
+    (exe_prefix_group_2_seg == 3'd3) ? ds :
+    (exe_prefix_group_2_seg == 3'd4) ? fs : gs;
+wire exe_fpu_is_ctrl =
+    (fpu_cmd_fop == 11'h3E3) || // FNINIT
+    (fpu_cmd_fop == 11'h3E2) || // FNCLEX
+    (fpu_cmd_fop == 11'h7E0) || // FNSTSW AX
+    (exe_decoder[15:14] != 2'b11 && exe_decoder[2:0] == 3'b001 &&
+     (exe_decoder[13:11] == 3'd5 || exe_decoder[13:11] == 3'd7)) || // FLDCW / FNSTCW
+    (exe_decoder[15:14] != 2'b11 && exe_decoder[2:0] == 3'b101 &&
+     exe_decoder[13:11] == 3'd7); // FNSTSW m16
+always @(posedge clk) begin
+    if(rst_n == 1'b0) begin
+        exe_fpu_fcs <= 16'd0;
+        exe_fpu_fds <= 16'd0;
+    end else begin
+        if(wr_fpu_clr_seg || (fpu_cmd_start && fpu_cmd_fop == 11'h3E3)) begin
+            exe_fpu_fcs <= 16'd0;
+            exe_fpu_fds <= 16'd0;
+        end else begin
+            if(rd_fpu_fcs_we)                              exe_fpu_fcs <= rd_fpu_fcs_val;
+            else if(fpu_cmd_start && ~exe_fpu_is_ctrl)     exe_fpu_fcs <= cs;
+            if(rd_fpu_fds_we)                              exe_fpu_fds <= rd_fpu_fds_val;
+            else if(fpu_cmd_start && ~exe_fpu_is_ctrl && (exe_decoder[15:14] != 2'b11))
+                                                           exe_fpu_fds <= exe_fpu_seg_sel;
+        end
+    end
+end
+
+// Aux port mux (read-stage FLDENV/FRSTOR and write-stage FNSTENV/FNSAVE are
+// mutually exclusive because read drains execute/write before starting).
+// ---- auxiliary write adapter -------------------------------------------------
+// The read stage (FLDENV / FRSTOR / FLDCW) and the write stage (FNSTENV /
+// FNSAVE) issue an auxiliary write as a single core cycle pulse.  The 80487
+// takes an auxiliary write on one of its own clock edges only, and that clock
+// is the core clock or every second core clock edge (fpu_clk_div.v) - which
+// one is not known here and must not matter (fpu_link.v).  Every pulse is
+// therefore taken into a two-entry queue and presented as a level until the FPU
+// side acknowledges it (fpu_aux_ack: the write was committed on an FPU clock
+// edge).  fpu_link.v registers the request on the FPU clock first, so the path
+// queue register -> FPU register has two core cycles on the half clock whatever
+// the phase, and the usual one on the full clock (ao486.sdc).
+// The read stage issues at most two writes in a row (header beat 4 and
+// RD_ENV_FOP in real mode); the write stage waits for fpu_aux_q_empty before
+// each FNSAVE image write (fpu_issue_ok).  Two entries cannot overflow: a
+// pulse is captured two core cycles after the stage decided to issue it, so a
+// decision taken on a non-empty queue could land on a full one.
+wire        fpu_aux_pulse       = rd_fpu_aux_wr | wr_fpu_aux_wr;
+wire [3:0]  fpu_aux_pulse_addr  = rd_fpu_aux_wr ? rd_fpu_aux_addr : wr_fpu_aux_addr;
+wire [79:0] fpu_aux_pulse_data  = rd_fpu_aux_wr ? rd_fpu_aux_wdata : wr_fpu_aux_wdata;
+
+reg         fpu_aux_q0_v;
+reg [3:0]   fpu_aux_q0_addr;
+reg [79:0]  fpu_aux_q0_data;
+reg         fpu_aux_q1_v;
+reg [3:0]   fpu_aux_q1_addr;
+reg [79:0]  fpu_aux_q1_data;
+reg         fpu_aux_gap;      // after a committed write: the request stays low until the FPU side is idle
+
+// the oldest entry is presented to the FPU side until it is committed; no write
+// waits for the FPU any more once both entries are gone
+assign fpu_aux_q_empty = ~fpu_aux_q0_v & ~fpu_aux_q1_v;
+assign exe_fpu_aux_q_empty = fpu_aux_q_empty;
+
+// auxiliary port: a pending write (the queue) or a read (the write stage's
+// FNSAVE / FNSTENV image read; the queue is empty then, see fpu_issue_ok).
+// fpu_aux_req drops between two writes so the FPU side sees the end of a request.
+wire [3:0]  fpu_aux_addr  = fpu_aux_q0_v ? fpu_aux_q0_addr : wr_fpu_aux_raddr;
+wire        fpu_aux_req    = fpu_aux_q0_v & ~fpu_aux_gap;
+wire [79:0] fpu_aux_wdata = fpu_aux_q0_data;
+wire        fpu_aux_ack;                            // from fpu_link.v: committed
+
+// the oldest write is committed: its acknowledge rose (not while the gap of the previous
+// write is pending - the acknowledge is a level that is still up then)
+wire        fpu_aux_pop  = fpu_aux_q0_v & fpu_aux_ack & ~fpu_aux_gap;
+wire        fpu_aux_push = fpu_aux_pulse;           // a third pending write cannot exist (see above)
+
+always @(posedge clk) begin
+    if (rst_n == 1'b0) begin
+        fpu_aux_q0_v  <= 1'b0;
+        fpu_aux_q1_v  <= 1'b0;
+        fpu_aux_gap   <= 1'b0;
+    end else begin
+        // the FPU side has dropped its acknowledge: it saw the request low, the next entry follows
+        if (fpu_aux_gap & ~fpu_aux_ack) fpu_aux_gap <= 1'b0;
+
+        if (fpu_aux_pop) begin
+            fpu_aux_gap <= 1'b1;
+            fpu_aux_q1_v <= 1'b0;
+            if (fpu_aux_q1_v) begin
+                // two were waiting: the second one follows (presented after the gap), a new one behind it
+                fpu_aux_q0_v     <= 1'b1;
+                fpu_aux_q0_addr  <= fpu_aux_q1_addr;
+                fpu_aux_q0_data  <= fpu_aux_q1_data;
+                if (fpu_aux_push) begin
+                    fpu_aux_q1_v     <= 1'b1;
+                    fpu_aux_q1_addr  <= fpu_aux_pulse_addr;
+                    fpu_aux_q1_data  <= fpu_aux_pulse_data;
+                end
+            end else begin
+                // one was waiting: a new one (if any) takes its place
+                fpu_aux_q0_v <= fpu_aux_push;
+                if (fpu_aux_push) begin
+                    fpu_aux_q0_addr  <= fpu_aux_pulse_addr;
+                    fpu_aux_q0_data  <= fpu_aux_pulse_data;
+                end
+            end
+        end else if (fpu_aux_push) begin
+            if (fpu_aux_q0_v) begin
+                fpu_aux_q1_v     <= 1'b1;
+                fpu_aux_q1_addr  <= fpu_aux_pulse_addr;
+                fpu_aux_q1_data  <= fpu_aux_pulse_data;
+            end else begin
+                fpu_aux_q0_v     <= 1'b1;
+                fpu_aux_q0_addr  <= fpu_aux_pulse_addr;
+                fpu_aux_q0_data  <= fpu_aux_pulse_data;
+            end
+        end
+    end
+end
+
+// ---- the CPU <-> FPU handshake (fpu_link.v) ----------------------------------
+// Registers the command request and the auxiliary write request on the FPU
+// clock, so that nothing in the CPU stages depends on the FPU clock ratio or
+// on which core edge the FPU clocks on.  fpu_cmd_start and fpu_aux_wr are the
+// 80487's inputs now (declared with the FPU signals above).
+
+fpu_link fpu_link_inst(
+    .rst_n      (rst_n),
+    .cmd_req    (fpu_cmd_req),
+    .aux_req    (fpu_aux_req),
+    .fpu_clk    (fpu_clk),
+    .fpu_busy   (fpu_busy),
+    .cmd_start  (fpu_cmd_start),
+    .aux_wr     (fpu_aux_wr),
+    .aux_ack    (fpu_aux_ack)
+);
+
+// fp80 memory forms: DB /5 (FLD m80), DB /7 (FSTP m80),
+// DF /4 (FBLD m80), DF /6 (FBSTP m80).  Only memory forms.
+wire fpu_is_m80   = (exe_decoder[15:14] != 2'b11) &&
+                    ( (exe_decoder[2:0] == 3'b011 &&
+                       (exe_decoder[13:11] == 3'd5 || exe_decoder[13:11] == 3'd7)) ||
+                      (exe_decoder[2:0] == 3'b111 &&
+                       (exe_decoder[13:11] == 3'd4 || exe_decoder[13:11] == 3'd6)) );
+// m64 memory operands:
+//   DC /0../7  arithmetic/compare m64 (FADD/FMUL/FCOM/FCOMP/FSUB/FSUBR/
+//              FDIV/FDIVR m64) -- ESC=100
+//   DD /0,/2,/3 FLD/FST/FSTP m64, and DD /7 FSTSW m16 (no read needed)
+//   DF /5,/7   FILD/FISTP m64 -- ESC=111
+// The old decode only covered DD /0,/2,/3 and DF /5,/7, so every DC
+// arithmetic memory form got src[31:0] instead of the qword.
+wire fpu_is_m64   = (exe_decoder[15:14] != 2'b11) &&
+                    ( (exe_decoder[2:0] == 3'b100) ||
+                      (exe_decoder[2:0] == 3'b101) ||
+                      (exe_decoder[2:0] == 3'b111 &&
+                       (exe_decoder[13:11] == 3'd5 || exe_decoder[13:11] == 3'd7)) );
+wire fpu_is_store = (exe_decoder[13:11] == 3'd2) || (exe_decoder[13:11] == 3'd3) ||
+                    (exe_decoder[13:11] == 3'd6) || (exe_decoder[13:11] == 3'd7);
+
+fpu_glue fpu_glue_inst(
+    .clk                    (clk),
+    .rst_n                  (rst_n),
+    .exe_reset              (exe_reset),
+    .exe_ready              (exe_ready),
+    .fpu_enable             (exe_fpu_usable && ~exe_fpu_env_op && ~wr_fpu_env_busy),
+    .launch_ok              (wr_fpu_launch_ok),
+    .exe_cmd_is_fpu         (exe_cmd == `CMD_fpu),
+    .exe_cmdex_esc          (exe_cmdex == `CMDEX_ESC_STEP_0),
+    .exe_cmdex_wait         (exe_cmdex == `CMDEX_WAIT_STEP_0),
+    .exe_modregrm_is_reg    (exe_decoder[15:14] == 2'b11),
+    .fpu_is_m80             (fpu_is_m80),
+    .fpu_is_m64             (fpu_is_m64),
+    .fpu_is_store           (fpu_is_store),
+    .fpu_is_fstswax         (exe_decoder[2:0] == 3'd7 && exe_decoder[15:8] == 8'hE0),
+    .exe_decoder            (exe_decoder),
+    .rd_fpu_operand         (exe_fpu_operand_r),
+    .src                    (src),
+    .exe_eip                (exe_eip),
+    .exe_linear             (protected_mode ? exe_address_effective : exe_linear),
+    .fpu_cmd_req           (fpu_cmd_req),
+    .fpu_cmd_inflight       (fpu_cmd_inflight),
+    .fpu_cmd_fop            (fpu_cmd_fop),
+    .fpu_cmd_operand        (fpu_cmd_operand),
+    .fpu_cmd_ip             (fpu_cmd_ip),
+    .fpu_cmd_dp             (fpu_cmd_dp),
+    .fpu_busy               (fpu_busy),
+    .fpu_done               (fpu_done),
+    .fpu_result             (fpu_result),
+    .fpu_irq                (fpu_irq),
+    .exe_waiting            (fpu_glue_waiting),
+    .fpu_result32           (fpu_result32)
+);
+
+fpu80487 fpu80487_inst(
+    .clk            (fpu_clk),      // clk, or clk / 2 (CPU clocks above 47 MHz)
+    .rst_n          (rst_n),
+    .fpu_enable     (fpu_enable),
+    .cmd_start      (fpu_cmd_start),
+    .cmd_fop        (fpu_cmd_fop),
+    .cmd_operand    (fpu_cmd_operand),
+    .cmd_ip         (fpu_cmd_ip),
+    .cmd_dp         (fpu_cmd_dp),
+    .busy           (fpu_busy),
+    .done           (fpu_done),
+    .result         (fpu_result),
+    .status_word    (exe_fpu_sw),
+    .control_word   (exe_fpu_cw),
+    .tag_word       (exe_fpu_tw),
+    .fop_code       (exe_fpu_fop),
+    .last_ip        (exe_fpu_ip),
+    .last_dp        (exe_fpu_dp),
+    .irq            (fpu_irq),
+    .aux_addr       (fpu_aux_addr),
+    .aux_wr         (fpu_aux_wr),
+    .aux_wdata      (fpu_aux_wdata),
+    .aux_rdata      (exe_fpu_aux_rdata)
+);
+
+
+//------------------------------------------------------------------------------
+
 execute_commands execute_commands_inst(
     .clk                (clk),
     .rst_n              (rst_n),
     
     .exe_reset          (exe_reset),
+    .fpu_enable         (fpu_enable),
     
     //general input
     .eax                (eax),              //input [31:0]

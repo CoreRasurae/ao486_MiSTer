@@ -1,0 +1,11 @@
+# ---- area mapping + half clock (the mapping to use inside the core on Cyclone V)
+set_global_assignment -name OPTIMIZATION_TECHNIQUE AREA
+set_global_assignment -name PHYSICAL_SYNTHESIS_REGISTER_DUPLICATION OFF
+set_global_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING OFF
+set_global_assignment -name ROUTER_REGISTER_DUPLICATION OFF
+set_global_assignment -name ROUTER_LCELL_INSERTION_AND_LOGIC_DUPLICATION OFF
+
+set_global_assignment -name TOP_LEVEL_ENTITY fpu80487_half
+set_global_assignment -name VERILOG_FILE "@TOP@/fpu80487_half.v"
+set_global_assignment -name VERILOG_FILE "@RTL@/../fpu_clk_div.v"
+set_instance_assignment -name VIRTUAL_PIN ON -to half

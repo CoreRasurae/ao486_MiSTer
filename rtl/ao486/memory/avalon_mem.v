@@ -59,7 +59,7 @@ module avalon_mem(
     output      [31:0]  readcode_partial,
     //END
     
-    output      [27:2]  snoop_addr,
+    output      [29:0]  snoop_addr,
     output      [31:0]  snoop_data,
     output       [3:0]  snoop_be,
     output              snoop_we,
@@ -224,7 +224,9 @@ wire dma_start = ~(writeburst_do | readburst_do | readcode_do);
 assign avm_write = rst_n && ((state == STATE_IDLE && (writeburst_do || (dma_write && dma_start))) || state == STATE_WRITE);
 assign avm_read  = rst_n && state == STATE_IDLE && ~writeburst_do && (readburst_do || readcode_do || dma_read);
 
-assign snoop_addr = avm_address[27:2];
+// Full 30-bit dword address: the L1 instruction cache must be able to
+// invalidate lines anywhere in the RAM window, not just below 256MB.
+assign snoop_addr = avm_address[31:2];
 assign snoop_data = avm_writedata;
 assign snoop_be   =  // does never need read_byte enable
    (state != STATE_IDLE)         ? byteenable_next :
@@ -232,7 +234,9 @@ assign snoop_be   =  // does never need read_byte enable
    dma_16bit                     ? {dma_address[1],dma_address[1],~dma_address[1],~dma_address[1]} : 
                                    (4'b0001 << dma_address[1:0]);
 
-assign snoop_we   = (!avm_address[31:28] && ~avm_waitrequest && avm_write);
+// Snoop every accepted CPU write in the RAM window. The old
+// !avm_address[31:28] guard only covered the first 256MB.
+assign snoop_we   = (~avm_waitrequest && avm_write && (avm_address < 30'h0BE00000));
 
 always @(posedge clk) begin
    if(!rst_n) begin

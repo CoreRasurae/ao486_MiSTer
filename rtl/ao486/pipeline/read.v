@@ -90,6 +90,17 @@ module read(
     input       [1:0]   iopl,
     
     input               cr0_pg,
+    input               fpu_esc_run,     // ESC memory cycles run (no #NM pending; the FPU may be absent)
+    input       [15:0]  fpu_tw,
+    input               rd_fpu_aux_q_empty,
+    output reg          rd_fpu_aux_wr,
+    output reg  [3:0]   rd_fpu_aux_addr,
+    output reg  [79:0]  rd_fpu_aux_wdata,
+    output reg          rd_fpu_fcs_we,
+    output reg  [15:0]  rd_fpu_fcs_val,
+    output reg          rd_fpu_fds_we,
+    output reg  [15:0]  rd_fpu_fds_val,
+    output      [2:0]   rd_prefix_group_2_seg_out,
     
     input               real_mode,
     input               v8086_mode,
@@ -162,6 +173,7 @@ module read(
     output      [1:0]   read_cpl,
     output      [31:0]  read_address,
     output      [3:0]   read_length,
+    output      [63:0]  rd_fpu_operand,
     output              read_lock,
     output              read_rmw,
     input       [63:0]  read_data,
@@ -351,6 +363,47 @@ wire read_rmw_system_dword;
 
 wire read_length_word;
 wire read_length_dword;
+wire rd_fpu_qword_read;
+wire rd_fpu_dword_read;
+
+// fp80 load (DB /5 FLD m80, DF /4 FBLD m80): the 64-bit body is read as a
+// qword and the sign/exponent as a second 2-byte pass at +8.
+wire rd_fpu_m80_load = fpu_esc_run && (rd_cmd == `CMD_fpu) && (rd_cmdex == `CMDEX_ESC_STEP_0) &&
+    (rd_decoder[15:14] != 2'b11) &&
+    ( (rd_decoder[2:0] == 3'b011 && rd_decoder[13:11] == 3'd5) ||
+      (rd_decoder[2:0] == 3'b111 && rd_decoder[13:11] == 3'd4) );
+reg  rd_fpu_m80_active, rd_fpu_m80_second, rd_fpu_m80_done;
+reg  [63:0] rd_fpu_m80_lo;
+wire rd_fpu_m80_busy = rd_fpu_m80_active && ~rd_fpu_m80_done;
+
+// FPU state-image loads: FLDENV (D9 /4, 14/28 B) and FRSTOR (DD /4, 94/108 B).
+// Streams directly from memory_read into fpu80487's aux write port once
+// execute and write are drained (~rd_mutex_busy_active).
+wire rd_fpu_env_load = fpu_esc_run && (rd_cmd == `CMD_fpu) && (rd_cmdex == `CMDEX_ESC_STEP_0) &&
+    (rd_decoder[15:14] != 2'b11) && (rd_decoder[13:11] == 3'd4) &&
+    (rd_decoder[2:0] == 3'b001 || rd_decoder[2:0] == 3'b101);
+localparam [2:0]
+    RD_ENV_IDLE    = 3'd0,
+    RD_ENV_HDR     = 3'd1,
+    RD_ENV_FOP     = 3'd2,
+    RD_ENV_STK     = 3'd3,
+    RD_ENV_TW_WAIT = 3'd4,
+    RD_ENV_TW      = 3'd5,
+    RD_ENV_DONE    = 3'd6;
+reg  [2:0]  rd_env_state;
+reg         rd_env_is_rstor;
+reg         rd_env_op32;
+reg         rd_env_pm;
+reg  [31:0] rd_env_addr;
+reg  [2:0]  rd_env_beat;
+reg  [2:0]  rd_env_reg;
+reg         rd_env_sub;
+reg  [2:0]  rd_env_top;
+reg  [15:0] rd_env_tw;
+reg  [15:0] rd_env_lo16;
+reg  [10:0] rd_env_fop;
+wire        rd_fpu_env_busy = rd_fpu_env_load && (rd_env_state != RD_ENV_DONE);
+wire        rd_fpu_env_rd_en = (rd_env_state == RD_ENV_HDR) || (rd_env_state == RD_ENV_STK);
 
 wire rd_src_is_memory;
 wire rd_src_is_io;
@@ -375,7 +428,7 @@ wire rd_dst_is_eip;
 
 //------------------------------------------------------------------------------
 
-assign rd_ready = ~(rd_reset) && ~(rd_waiting) && rd_cmd != `CMD_NULL && ~(exe_busy);
+assign rd_ready = ~(rd_reset) && ~(rd_waiting) && rd_cmd != `CMD_NULL && ~(exe_busy) && ~(rd_fpu_m80_busy) && ~(rd_fpu_env_busy);
 
 assign rd_busy  = rd_waiting || (rd_ready == `FALSE && rd_cmd != `CMD_NULL);
 
@@ -385,6 +438,7 @@ assign r_load = micro_ready;
 
 reg [2:0]   rd_modregrm_len;
 reg [2:0]   rd_prefix_group_2_seg;
+assign rd_prefix_group_2_seg_out = rd_prefix_group_2_seg;
 
 always @(posedge clk) begin if(rst_n == 1'b0) rd_decoder              <= 88'd0;     else if(r_load) rd_decoder              <= micro_decoder;              end
 always @(posedge clk) begin if(rst_n == 1'b0) rd_eip                  <= 32'd0;     else if(r_load) rd_eip                  <= micro_eip;                  end
@@ -544,14 +598,21 @@ assign read_lock = rd_prefix_group_1_lock;
 
 
 assign read_address =
-    (read_rmw_virtual || read_virtual)?     rd_seg_linear :
+    (rd_fpu_env_load && rd_fpu_env_rd_en)?  rd_env_addr :
+    (read_rmw_virtual || read_virtual)?     (rd_fpu_m80_second ?
+                                             rd_seg_linear + 32'd8 : rd_seg_linear) :
     (read_system_descriptor)?               rd_descriptor_offset :
                                             rd_system_linear; //used by read_rmw_system_dword, read_system_dword,read_system_word,read_system_qword
 
 assign read_length =
+    (rd_fpu_env_load && rd_env_state == RD_ENV_HDR)? (rd_env_op32 ? 4'd4 : 4'd2) :
+    (rd_fpu_env_load && rd_env_state == RD_ENV_STK)? (rd_env_sub  ? 4'd2 : 4'd8) :
+    rd_fpu_m80_second?          4'd2 :
     read_system_word?           4'd2 :
     read_system_dword?          4'd4 :
     read_system_qword?          4'd8 :
+    rd_fpu_qword_read?          4'd8 :
+    rd_fpu_dword_read?          4'd4 :
     read_rmw_system_dword?      4'd4 :
     read_system_descriptor?     4'd8 :
     rd_is_8bit?                 4'd1 :
@@ -563,19 +624,208 @@ assign read_length =
 always @(posedge clk) begin
     if(rst_n == 1'b0)                                               rd_one_mem_read <= `FALSE;
     else if(rd_ready || rd_reset)                                   rd_one_mem_read <= `FALSE;
+    else if(read_done && ~(read_page_fault) && ~(read_ac_fault) &&
+            ((rd_fpu_m80_load && ~(rd_fpu_m80_second)) || rd_fpu_env_load))
+                                                                    rd_one_mem_read <= `FALSE;
     else if(read_done && ~(read_page_fault) && ~(read_ac_fault))    rd_one_mem_read <= `TRUE;
+end
+
+// fp80 load sequencer + FLDENV/FRSTOR state-image loader (shares rd_fpu_m80_lo)
+wire [15:0] rd_env_tw_final = rd_env_is_rstor ? {
+    (rd_env_tw[15:14] == 2'b11) ? 2'b11 : fpu_tw[15:14],
+    (rd_env_tw[13:12] == 2'b11) ? 2'b11 : fpu_tw[13:12],
+    (rd_env_tw[11:10] == 2'b11) ? 2'b11 : fpu_tw[11:10],
+    (rd_env_tw[9:8]   == 2'b11) ? 2'b11 : fpu_tw[9:8],
+    (rd_env_tw[7:6]   == 2'b11) ? 2'b11 : fpu_tw[7:6],
+    (rd_env_tw[5:4]   == 2'b11) ? 2'b11 : fpu_tw[5:4],
+    (rd_env_tw[3:2]   == 2'b11) ? 2'b11 : fpu_tw[3:2],
+    (rd_env_tw[1:0]   == 2'b11) ? 2'b11 : fpu_tw[1:0]
+} : rd_env_tw;
+
+always @(posedge clk) begin
+    if(rst_n == 1'b0) begin
+        rd_fpu_m80_active <= `FALSE; rd_fpu_m80_second <= `FALSE; rd_fpu_m80_done <= `FALSE;
+        rd_fpu_m80_lo <= 64'd0;
+        rd_env_state <= RD_ENV_IDLE; rd_env_is_rstor <= 1'b0; rd_env_op32 <= 1'b0; rd_env_pm <= 1'b0;
+        rd_env_addr <= 32'd0; rd_env_beat <= 3'd0; rd_env_reg <= 3'd0; rd_env_sub <= 1'b0;
+        rd_env_top <= 3'd0; rd_env_tw <= 16'hFFFF; rd_env_lo16 <= 16'd0; rd_env_fop <= 11'd0;
+        rd_fpu_aux_wr <= 1'b0; rd_fpu_aux_addr <= 4'd0; rd_fpu_aux_wdata <= 80'd0;
+        rd_fpu_fcs_we <= 1'b0; rd_fpu_fcs_val <= 16'd0;
+        rd_fpu_fds_we <= 1'b0; rd_fpu_fds_val <= 16'd0;
+    end else begin
+        rd_fpu_aux_wr <= 1'b0;
+        rd_fpu_fcs_we <= 1'b0;
+        rd_fpu_fds_we <= 1'b0;
+
+        if(rd_reset || rd_ready) begin
+            rd_fpu_m80_active <= `FALSE; rd_fpu_m80_second <= `FALSE; rd_fpu_m80_done <= `FALSE;
+            rd_env_state <= RD_ENV_IDLE;
+        end else begin
+            // FLD m80 / FBLD m80 two-pass read
+            if(rd_fpu_m80_load && ~(rd_fpu_m80_active)) begin
+                rd_fpu_m80_active <= `TRUE; rd_fpu_m80_second <= `FALSE; rd_fpu_m80_done <= `FALSE;
+            end else if(rd_fpu_m80_load && rd_fpu_m80_active && ~(rd_fpu_m80_second) &&
+                        read_done && ~(read_page_fault) && ~(read_ac_fault)) begin
+                rd_fpu_m80_lo <= read_8; rd_fpu_m80_second <= `TRUE;
+            end else if(rd_fpu_m80_load && rd_fpu_m80_active && rd_fpu_m80_second &&
+                        read_done && ~(read_page_fault) && ~(read_ac_fault)) begin
+                rd_fpu_m80_done <= `TRUE;
+            end
+
+            // FLDENV (D9 /4) / FRSTOR (DD /4) streaming loader
+            case(rd_env_state)
+                RD_ENV_IDLE: begin
+                    if(rd_fpu_env_load && ~(rd_mutex_busy_active) && rd_address_effective_ready &&
+                       ~(rd_seg_gp_fault_init) && ~(rd_seg_gp_fault) &&
+                       ~(rd_seg_ss_fault_init) && ~(rd_seg_ss_fault)) begin
+                        rd_env_is_rstor <= (rd_decoder[2:0] == 3'b101);
+                        rd_env_op32     <= rd_operand_32bit;
+                        rd_env_pm       <= protected_mode;
+                        rd_env_addr     <= rd_seg_linear;
+                        rd_env_beat     <= 3'd0;
+                        rd_env_reg      <= 3'd0;
+                        rd_env_sub      <= 1'b0;
+                        rd_env_state    <= RD_ENV_HDR;
+                    end
+                end
+                RD_ENV_HDR: begin
+                    if(read_done && ~(read_page_fault) && ~(read_ac_fault)) begin
+                        rd_env_addr <= rd_env_addr + (rd_env_op32 ? 32'd4 : 32'd2);
+                        case(rd_env_beat)
+                            3'd0: begin
+                                rd_fpu_aux_wr    <= 1'b1;
+                                rd_fpu_aux_addr  <= 4'd8; // CW (bit 6 forced 1, reserved cleared)
+                                rd_fpu_aux_wdata <= { 64'd0, (read_data[15:0] & 16'h1F3F) | 16'h0040 };
+                                rd_env_beat      <= 3'd1;
+                            end
+                            3'd1: begin
+                                rd_env_top       <= read_data[13:11];
+                                rd_fpu_aux_wr    <= 1'b1;
+                                rd_fpu_aux_addr  <= 4'd9; // SW (rebuilds adr_tab)
+                                rd_fpu_aux_wdata <= { 64'd0, read_data[15:0] };
+                                rd_env_beat      <= 3'd2;
+                            end
+                            3'd2: begin
+                                rd_env_tw        <= read_data[15:0];
+                                rd_env_beat      <= 3'd3;
+                            end
+                            3'd3: begin
+                                if(rd_env_pm) begin
+                                    rd_fpu_aux_wr    <= 1'b1;
+                                    rd_fpu_aux_addr  <= 4'd11; // FIP
+                                    rd_fpu_aux_wdata <= { 48'd0, rd_env_op32 ? read_data[31:0] : { 16'd0, read_data[15:0] } };
+                                end else begin
+                                    rd_env_lo16 <= read_data[15:0];
+                                end
+                                rd_env_beat <= 3'd4;
+                            end
+                            3'd4: begin
+                                if(rd_env_pm) begin
+                                    rd_fpu_fcs_we    <= 1'b1;
+                                    rd_fpu_fcs_val   <= read_data[15:0];
+                                    rd_fpu_aux_wr    <= 1'b1;
+                                    rd_fpu_aux_addr  <= 4'd13; // FOP
+                                    rd_fpu_aux_wdata <= { 69'd0, rd_env_op32 ? read_data[26:16] : 11'd0 };
+                                    rd_env_beat      <= 3'd5;
+                                end else begin
+                                    rd_fpu_fcs_we    <= 1'b1;
+                                    rd_fpu_fcs_val   <= 16'd0;
+                                    rd_env_fop       <= read_data[10:0];
+                                    rd_fpu_aux_wr    <= 1'b1;
+                                    rd_fpu_aux_addr  <= 4'd11; // FIP linear (real/V86)
+                                    rd_fpu_aux_wdata <= { 48'd0, rd_env_op32 ? { read_data[27:12], rd_env_lo16 }
+                                                                             : { 12'd0, read_data[15:12], rd_env_lo16 } };
+                                    rd_env_beat      <= 3'd5;
+                                    rd_env_state     <= RD_ENV_FOP;
+                                end
+                            end
+                            3'd5: begin
+                                if(rd_env_pm) begin
+                                    rd_fpu_aux_wr    <= 1'b1;
+                                    rd_fpu_aux_addr  <= 4'd12; // FDP
+                                    rd_fpu_aux_wdata <= { 48'd0, rd_env_op32 ? read_data[31:0] : { 16'd0, read_data[15:0] } };
+                                end else begin
+                                    rd_env_lo16 <= read_data[15:0];
+                                end
+                                rd_env_beat <= 3'd6;
+                            end
+                            default: begin // 3'd6
+                                if(rd_env_pm) begin
+                                    rd_fpu_fds_we  <= 1'b1;
+                                    rd_fpu_fds_val <= read_data[15:0];
+                                end else begin
+                                    rd_fpu_fds_we    <= 1'b1;
+                                    rd_fpu_fds_val   <= 16'd0;
+                                    rd_fpu_aux_wr    <= 1'b1;
+                                    rd_fpu_aux_addr  <= 4'd12; // FDP linear (real/V86)
+                                    rd_fpu_aux_wdata <= { 48'd0, rd_env_op32 ? { read_data[27:12], rd_env_lo16 }
+                                                                             : { 12'd0, read_data[15:12], rd_env_lo16 } };
+                                end
+                                rd_env_reg   <= 3'd0;
+                                rd_env_sub   <= 1'b0;
+                                rd_env_state <= rd_env_is_rstor ? RD_ENV_STK : RD_ENV_TW;
+                            end
+                        endcase
+                    end
+                end
+                RD_ENV_FOP: begin
+                    rd_fpu_aux_wr    <= 1'b1;
+                    rd_fpu_aux_addr  <= 4'd13; // FOP (real/V86)
+                    rd_fpu_aux_wdata <= { 69'd0, rd_env_fop };
+                    rd_env_state     <= RD_ENV_HDR;
+                end
+                RD_ENV_STK: begin
+                    if(read_done && ~(read_page_fault) && ~(read_ac_fault)) begin
+                        if(~rd_env_sub) begin
+                            rd_fpu_m80_lo <= read_8;
+                            rd_env_addr   <= rd_env_addr + 32'd8;
+                            rd_env_sub    <= 1'b1;
+                        end else begin
+                            rd_fpu_aux_wr    <= 1'b1;
+                            rd_fpu_aux_addr  <= { 1'b0, (rd_env_top + rd_env_reg) };
+                            rd_fpu_aux_wdata <= { read_4[15:0], rd_fpu_m80_lo };
+                            rd_env_addr      <= rd_env_addr + 32'd2;
+                            rd_env_sub       <= 1'b0;
+                            if(rd_env_reg == 3'd7) rd_env_state <= RD_ENV_TW_WAIT;
+                            else                   rd_env_reg   <= rd_env_reg + 3'd1;
+                        end
+                    end
+                end
+                RD_ENV_TW_WAIT: begin
+                    rd_env_state <= RD_ENV_TW;
+                end
+                RD_ENV_TW: begin
+                    rd_fpu_aux_wr    <= 1'b1;
+                    rd_fpu_aux_addr  <= 4'd10; // TW (final, after stack writes)
+                    rd_fpu_aux_wdata <= { 64'd0, rd_env_tw_final };
+                    rd_env_state     <= RD_ENV_DONE;
+                end
+                default: ; // RD_ENV_DONE
+            endcase
+        end
+    end
 end
 
 assign read_do = 
     ~(rd_reset) &&
+    // A dependent FPU memory load must not issue its read while a previous
+    // memory write is still retired by the write stage.
+    ~(fpu_esc_run && rd_cmd == `CMD_fpu && rd_mutex_busy_memory) &&
+    (~rd_fpu_env_load || rd_fpu_env_rd_en) &&
+    // one state-image beat at a time: the beat's auxiliary write is taken by the FPU
+    // side (acknowledged) before the next beat is read (the two follow-up writes,
+    // RD_ENV_FOP and RD_ENV_TW, are the pairs the two-entry queue is made for)
+    (~rd_fpu_env_load || rd_fpu_aux_q_empty) &&
     ((rd_address_effective_ready && (read_rmw_virtual || read_virtual)) || memory_read_system) &&
     ~(rd_one_mem_read) && ~(read_page_fault) && ~(read_ac_fault) &&
     ~(rd_seg_gp_fault_init) && ~(rd_seg_gp_fault) && ~(rd_descriptor_gp_fault) && ~(rd_seg_ss_fault_init) && ~(rd_seg_ss_fault) && ~(rd_io_allow_fault) && ~(rd_ss_esp_from_tss_fault);
         
-assign read_for_rd_ready = rd_one_mem_read || (read_done && ~(read_page_fault) && ~(read_ac_fault));
+assign read_for_rd_ready = rd_fpu_env_load ? (rd_env_state == RD_ENV_DONE)
+                                           : (rd_one_mem_read || (read_done && ~(read_page_fault) && ~(read_ac_fault)));
 
 assign read_4 = read_data[31:0];
 assign read_8 = read_data;
+assign rd_fpu_operand = (rd_fpu_m80_active)? rd_fpu_m80_lo : read_8;
 
 //------------------------------------------------------------------------------ write check
 
@@ -804,6 +1054,7 @@ read_commands read_commands_inst(
     
     .cpl                                (cpl),                                  //input [1:0]
     .cr0_pg                             (cr0_pg),                               //input
+    .fpu_esc_run                         (fpu_esc_run),                           //input
     
     .real_mode                          (real_mode),                            //input
     .v8086_mode                         (v8086_mode),                           //input
@@ -916,6 +1167,8 @@ read_commands read_commands_inst(
     
     .read_length_word                   (read_length_word),                     //output
     .read_length_dword                  (read_length_dword),                    //output
+    .rd_fpu_qword_read                  (rd_fpu_qword_read),                    //output
+    .rd_fpu_dword_read                  (rd_fpu_dword_read),                    //output
     
     .read_for_rd_ready                  (read_for_rd_ready),                    //input
     .write_virtual_check_ready          (write_virtual_check_ready),            //input

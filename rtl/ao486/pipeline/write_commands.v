@@ -93,6 +93,8 @@ module write_commands(
     
     input       [31:0]  exe_buffer,
     input       [463:0] exe_buffer_shifted,
+    input               fpu_enable,
+    input       [31:0]  wr_fpu_result,   // 80487 result port (FSTSW AX)
     
     //global output
     output              wr_glob_param_1_set,

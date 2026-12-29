@@ -10847,6 +10847,10 @@ normal_post:
   in   al, PORT_CMOS_DATA
   mov  0x0410, ax
 
+  ;; math coprocessor: detect it by executing it (the 80487 answers only
+  ;; when the core has it enabled) and set equipment word bit 1 (INT 11h)
+  ;; accordingly - CMOS 0x14 alone says nothing on this core
+  call math_coprocessor_detect
 
   ;; Parallel setup
   xor ax, ax
@@ -10955,6 +10959,49 @@ normal_post:
 
   sti        ;; enable interrupts
   int  #0x19
+
+;--- math coprocessor detection ----------------------------------------------
+; The core executes ESC instructions only when the 80487 is enabled (OSD
+; "80487 FPU: On").  Without it an ESC store form writes 0FFh and FSTSW AX
+; returns all ones.  CheckIt 3.0 tells a real coprocessor from an emulator
+; with the same sequence: FINIT; FLDZ; FLDZ; FCOMPP sets the C3 condition
+; code (equal), so the status word is non-zero; FINIT clears it again on a
+; coprocessor; FSTSW AX and SAHF then give ZF = 0 (an emulator or the
+; all-ones bus leaves bits set: ZF = 1).  The result goes to the equipment
+; word (40:10 bit 1, the word INT 11h returns) and to CMOS 0x14 bit 1,
+; which the POST reads back on every boot.  The coprocessor is asked once,
+; here: INT 11h only returns the word.  A detected coprocessor is left
+; initialised (FINIT).  Clobbers AX, BX and the flags.
+math_coprocessor_detect:
+  db 0xdb, 0xe3   ;; fninit      - DB E3 (not DF E3: that is reserved and only sets IE)
+                  ;;              reset the coprocessor if one answers
+  db 0xd9, 0xee   ;; fldz
+  db 0xd9, 0xee   ;; fldz
+  db 0xde, 0xd9   ;; fcompp      - equal: the C3 condition code sets the status word
+  db 0xdb, 0xe3   ;; fninit      - a coprocessor clears it again
+  db 0xdf, 0xe0   ;; fstsw ax    - status word -> AX (all ones without one)
+  sahf            ;; C0/C2/C3 -> CF/PF/ZF
+  jz   math_coprocessor_absent
+  mov  al, 0x0410  ;; low byte of the equipment word: bit 1 = math coprocessor
+  or   al, #0x02
+  mov  0x0410, al
+  mov  bx, #0x02FF  ;; BH: bits to set, BL: bits to keep
+  jmp  math_coprocessor_cmos
+math_coprocessor_absent:
+  mov  al, 0x0410
+  and  al, #0xFD
+  mov  0x0410, al
+  mov  bx, #0x00FD
+math_coprocessor_cmos:
+  mov  al, #0x94  ;; CMOS register 0x14, NMI off while the index is set
+  out  PORT_CMOS_INDEX, al
+  in   al, PORT_CMOS_DATA
+  or   al, bh
+  and  al, bl
+  out  PORT_CMOS_DATA, al
+  mov  al, #0x14
+  out  PORT_CMOS_INDEX, al
+  ret
 
 .org 0xe2c3 ; NMI Handler Entry Point
 nmi:

@@ -33,6 +33,7 @@ module execute_commands(
     input               rst_n,
     
     input               exe_reset,
+    input               fpu_enable,
     
     //general input
     input       [31:0]  eax,

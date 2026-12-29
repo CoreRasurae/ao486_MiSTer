@@ -271,6 +271,7 @@ wire cond_154 = exe_cmd == `CMD_PUSHA;
 wire cond_155 = exe_cmdex[2:0] == 3'd4;
 wire cond_156 = exe_cmd == `CMD_fpu && exe_cmdex == `CMDEX_ESC_STEP_0;
 wire cond_157 = cr0_em || cr0_ts;
+wire cond_fpu_wait_nm = fpu_enable && exe_cmd == `CMD_fpu && exe_cmdex == `CMDEX_WAIT_STEP_0 && cr0_mp && cr0_ts;
 wire cond_158 = exe_cmd == `CMD_SETcc;
 wire cond_159 = exe_condition;
 wire cond_160 = exe_cmd == `CMD_CMPXCHG;
@@ -792,6 +793,7 @@ assign exe_waiting =
     (cond_153 && cond_72)? (`TRUE) :
     (cond_154 && cond_10)? (`TRUE) :
     (cond_156 && cond_157)? (`TRUE) :
+    (cond_fpu_wait_nm)? (`TRUE) :
     (cond_158 && cond_51)? (`TRUE) :
     (cond_160 && cond_161)? (`TRUE) :
     (cond_162 && cond_10)? (`TRUE) :
@@ -1034,6 +1036,7 @@ assign exe_cmpxchg_switch_carry =
     1'd0;
 assign exe_trigger_nm_fault =
     (cond_156 && cond_157)? (`TRUE) :
+    (cond_fpu_wait_nm)? (`TRUE) :
     1'd0;
 assign exe_arith_index =
     (cond_0)? ( (`ARITH_VALID | `ARITH_ADD)) :

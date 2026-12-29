@@ -1,0 +1,6 @@
+# ---- half clock: the 80487 on clk / 2 through fpu_clk_div.v (measurement top
+# fpu80487_half.v), the FPU-internal paths constrained with two core cycles (ao486.sdc)
+set_global_assignment -name TOP_LEVEL_ENTITY fpu80487_half
+set_global_assignment -name VERILOG_FILE "@TOP@/fpu80487_half.v"
+set_global_assignment -name VERILOG_FILE "@RTL@/../fpu_clk_div.v"
+set_instance_assignment -name VIRTUAL_PIN ON -to half

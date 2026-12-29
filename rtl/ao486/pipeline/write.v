@@ -58,6 +58,28 @@ module write(
     //pipeline input
     input       [31:0]  exe_buffer,
     input       [463:0] exe_buffer_shifted,
+    input               fpu_enable,
+    input               fpu_issue_ok,
+    input       [31:0]  wr_fpu_result,   // 80487 result port (FSTSW AX)
+    input       [79:0]  wr_fpu_result80, // full 80487 result (m64/m80 stores)
+    input               fpu_busy,        // 80487 busy: hold FPU stores until done
+    input               fpu_cmd_inflight, // an ESC in the execute stage has launched its command (80487)
+    output wire         wr_fpu_launch_ok,// the write stage is at an instruction boundary and takes no interrupt / trap now
+    input       [15:0]  fpu_cw,
+    input       [15:0]  fpu_sw,
+    input       [15:0]  fpu_tw,
+    input       [10:0]  fpu_fop,
+    input       [31:0]  fpu_ip,
+    input       [31:0]  fpu_dp,
+    input       [15:0]  fpu_fcs,
+    input       [15:0]  fpu_fds,
+    input       [79:0]  fpu_aux_rdata,
+    output reg          wr_fpu_aux_wr,
+    output reg  [3:0]   wr_fpu_aux_addr,
+    output reg  [79:0]  wr_fpu_aux_wdata,
+    output      [3:0]   wr_fpu_aux_raddr,
+    output reg          wr_fpu_clr_seg,
+    output              wr_fpu_env_busy,
     
     input               dr6_bd_set,
     
@@ -351,6 +373,7 @@ wire iflag_to_reg;
 
 wire wr_debug_prepare;
 wire wr_interrupt_possible_prepare;
+wire wr_interrupt_possible_prepare_noinflight;
 
 wire wr_clear_rflag;
 
@@ -444,7 +467,6 @@ wire        zflag_to_reg;
 wire        sflag_to_reg;
 wire        oflag_to_reg;
 wire        tflag_to_reg;
-//wire        iflag_to_reg; --declared above
 wire        dflag_to_reg;
 wire [1:0]  iopl_to_reg;
 wire        ntflag_to_reg;
@@ -540,9 +562,15 @@ wire wr_one_cycle_wait;
 
 //------------------------------------------------------------------------------
 
-assign wr_ready = ~(wr_waiting) && wr_cmd != `CMD_NULL; //NOTE: do not use: wr_mutex[`MUTEX_ACTIVE_BIT];
+// An FPU store must stay in the write stage (and keep the memory mutex)
+// until the memory subsystem acknowledges write_done.  Holding wr_busy here
+// also keeps the next FPU instruction out of execute, so its operand read
+// cannot race the store.
+wire wr_fpu_pending;
 
-assign wr_busy = wr_waiting || exc_init || wr_debug_prepare || wr_interrupt_possible_prepare || (wr_one_cycle_wait && wr_first_cycle);
+assign wr_ready = ~(wr_waiting) && wr_cmd != `CMD_NULL && ~(wr_fpu_pending); //NOTE: do not use: wr_mutex[`MUTEX_ACTIVE_BIT];
+
+assign wr_busy = wr_waiting || wr_fpu_pending || exc_init || wr_debug_prepare || wr_interrupt_possible_prepare || (wr_one_cycle_wait && wr_first_cycle);
 
 assign w_load = exe_ready;
 
@@ -553,7 +581,26 @@ assign wr_is_front = wr_cmd != `CMD_NULL;
 assign wr_finished =
     wr_ready && (~(wr_not_finished) || (wr_hlt_in_progress && iflag_to_reg && interrupt_do) || wr_string_in_progress);
 
+// An FPU command in flight belongs to an instruction that has not retired yet.
+// The interrupt (and the debug trap below) is taken at the next instruction
+// boundary only: while the 80487 is busy or the ESC in the execute stage has
+// launched its command. The write stage holds the interrupt back until that
+// instruction has retired, and the launch is suppressed in a cycle that accepts
+// one, or in which the write stage discards the stages behind it (a far CALL,
+// IRET, INT, string iteration: wr_req_reset_exe) - and until the write stage's
+// instruction is finished.
+wire wr_fpu_inflight = fpu_busy | fpu_cmd_inflight;
+// Also not while an interrupt or trap accepted at an earlier boundary is on its way
+// (wr_interrupt_possible / wr_debug_init are registered; the exception unit flushes the
+// stages one or two cycles later).
+assign wr_fpu_launch_ok = ((wr_cmd == `CMD_NULL) || (wr_ready && ~(wr_not_finished))) &&
+                         ~(wr_interrupt_possible_prepare_noinflight | wr_debug_prepare | wr_req_reset_exe |
+                           wr_interrupt_possible | wr_debug_init | exc_init);
+
 assign wr_interrupt_possible_prepare =
+    wr_interrupt_possible_prepare_noinflight && ~(wr_fpu_inflight);
+
+assign wr_interrupt_possible_prepare_noinflight =
     interrupt_do &&
     wr_ready && (~(wr_not_finished) || wr_hlt_in_progress || wr_string_in_progress) &&
     ~(wr_debug_prepare) &&
@@ -569,7 +616,7 @@ end
 
 always @(posedge clk) begin
     if(rst_n == 1'b0)   wr_debug_init <= `FALSE;
-    else                wr_debug_init <= wr_debug_prepare;
+    else                wr_debug_init <= wr_debug_prepare && ~(wr_fpu_inflight);
 end
 
 always @(posedge clk) begin
@@ -654,6 +701,251 @@ assign wr_modregrm_mod = wr_decoder[15:14];
 assign wr_modregrm_reg = wr_decoder[13:11];
 assign wr_modregrm_rm  = wr_decoder[10:8];
 
+// 80487 FPU memory stores.  The store width has to be derived from the
+// escape byte and the modrm reg field; ESC instructions carry no
+// operand-size prefix.
+function fpu_store_mm;
+    input [2:0] esc;
+    input [2:0] rfld;
+    begin
+        fpu_store_mm =
+            (esc == 3'b001 && (rfld == 3'd2 || rfld == 3'd3 || rfld == 3'd6 || rfld == 3'd7)) ||
+            (esc == 3'b101 && (rfld == 3'd1 || rfld == 3'd2 || rfld == 3'd3 ||
+                               rfld == 3'd6 || rfld == 3'd7)) ||
+            (esc == 3'b011 && (rfld == 3'd1 || rfld == 3'd2 || rfld == 3'd3 || rfld == 3'd7)) ||
+            (esc == 3'b111 && (rfld == 3'd1 || rfld == 3'd2 || rfld == 3'd3 ||
+                               rfld == 3'd6 || rfld == 3'd7));
+    end
+endfunction
+
+function [3:0] fpu_store_bytes;
+    input [2:0] esc;
+    input [2:0] rfld;
+    begin
+        if      (esc == 3'b001 && rfld == 3'd7)                                 fpu_store_bytes = 4'd2;
+        else if (esc == 3'b101 && rfld == 3'd7)                                 fpu_store_bytes = 4'd2;
+        else if (esc == 3'b111 && (rfld == 3'd1 || rfld == 3'd2 || rfld == 3'd3)) fpu_store_bytes = 4'd2;
+        else if (esc == 3'b011 && rfld == 3'd7)                                 fpu_store_bytes = 4'd10;
+        else if (esc == 3'b111 && rfld == 3'd6)                                 fpu_store_bytes = 4'd10;
+        else if (esc == 3'b101 && (rfld == 3'd1 || rfld == 3'd2 || rfld == 3'd3)) fpu_store_bytes = 4'd8;
+        else if (esc == 3'b111 && rfld == 3'd7)                                 fpu_store_bytes = 4'd8;
+        else                                                                    fpu_store_bytes = 4'd4;
+    end
+endfunction
+
+wire [2:0] wr_fpu_esc = wr_decoder[2:0];
+wire [2:0] wr_fpu_reg = wr_decoder[13:11];
+wire wr_fpu_esc_instr = (wr_cmd == `CMD_fpu) && (wr_cmdex != `CMDEX_WAIT_STEP_0);
+wire exe_fpu_esc_instr_l = (exe_cmd == `CMD_fpu) && (exe_cmdex != `CMDEX_WAIT_STEP_0);
+
+wire wr_fpu_env_store = wr_fpu_esc_instr && (wr_modregrm_mod != 2'b11) &&
+                        (wr_fpu_reg == 3'd6) &&
+                        (wr_fpu_esc == 3'b001 || wr_fpu_esc == 3'b101);
+wire wr_fpu_store = wr_fpu_esc_instr && (wr_modregrm_mod != 2'b11) &&
+                    fpu_store_mm(wr_fpu_esc, wr_fpu_reg) && ~wr_fpu_env_store;
+wire [3:0] wr_fpu_store_bytes = fpu_store_bytes(wr_fpu_esc, wr_fpu_reg);
+wire wr_fpu_m16 = wr_fpu_store && (wr_fpu_store_bytes == 4'd2);
+
+// incoming (execute-stage) store, latched at w_load
+wire [2:0] exe_fpu_esc_l = exe_decoder[2:0];
+wire [2:0] exe_fpu_reg_l = exe_decoder[13:11];
+wire exe_fpu_env_store_l = exe_fpu_esc_instr_l && (exe_decoder[15:14] != 2'b11) &&
+                           (exe_fpu_reg_l == 3'd6) &&
+                           (exe_fpu_esc_l == 3'b001 || exe_fpu_esc_l == 3'b101);
+wire exe_fpu_store_l = exe_fpu_esc_instr_l && (exe_decoder[15:14] != 2'b11) &&
+                       fpu_store_mm(exe_fpu_esc_l, exe_fpu_reg_l) && ~exe_fpu_env_store_l;
+wire [3:0] exe_fpu_store_bytes_l = fpu_store_bytes(exe_fpu_esc_l, exe_fpu_reg_l);
+
+// Multi-beat FPU store: one dword per beat, plus the trailing word for m80.
+reg  [1:0]  wr_fpu_beat;
+reg         wr_fpu_beat_done;
+reg         wr_fpu_multi_active;
+reg  [79:0] wr_fpu_store_data;
+reg  [31:0] wr_fpu_store_addr;
+reg  [3:0]  wr_fpu_store_bytes_r;
+
+wire wr_fpu_beat_last = (wr_fpu_store_bytes_r == 4'd8) ? (wr_fpu_beat == 2'd1) :
+                                                         (wr_fpu_beat == 2'd2);
+wire wr_fpu_multi_do  = wr_fpu_multi_active && ~(wr_fpu_beat_done);
+
+// FPU state-image store sequencer: FNSTENV (D9 /6) and FNSAVE (DD /6)
+localparam [2:0]
+    WR_ENV_IDLE   = 3'd0,
+    WR_ENV_HDR    = 3'd1,
+    WR_ENV_STK    = 3'd2,
+    WR_ENV_POST   = 3'd3,
+    WR_ENV_COMMIT = 3'd4,
+    WR_ENV_DONE   = 3'd5;
+reg  [2:0]  wr_env_state;
+reg         wr_env_is_save;
+reg         wr_env_beat_done;
+reg  [31:0] wr_env_addr;
+reg  [2:0]  wr_env_beat;
+reg  [2:0]  wr_env_reg;
+reg  [1:0]  wr_env_sub;
+reg  [2:0]  wr_env_post_cnt;
+
+wire wr_env_write_active = (wr_env_state == WR_ENV_HDR) || (wr_env_state == WR_ENV_STK);
+wire wr_env_do           = wr_env_write_active && ~(wr_env_beat_done);
+assign wr_fpu_env_busy   = wr_fpu_env_store && (wr_env_state != WR_ENV_DONE);
+assign wr_fpu_aux_raddr  = { 1'b0, (fpu_sw[13:11] + wr_env_reg) };
+
+wire [31:0] fpu_ip_lin = { 12'd0, fpu_fcs, 4'd0 } + fpu_ip;
+wire [31:0] fpu_dp_lin = fpu_dp;
+wire [2:0]  wr_env_beat_sel = fpu_enable ? wr_env_beat : 3'd7;
+reg  [31:0] wr_env_hdr_data;
+always @* begin
+    case(wr_env_beat_sel)
+        3'd0: wr_env_hdr_data = { 16'hFFFF, fpu_cw };
+        3'd1: wr_env_hdr_data = { 16'hFFFF, fpu_sw };
+        3'd2: wr_env_hdr_data = { 16'hFFFF, fpu_tw };
+        3'd3: wr_env_hdr_data = protected_mode
+                                ? (wr_operand_32bit ? fpu_ip : { 16'd0, fpu_ip[15:0] })
+                                : { 16'hFFFF, fpu_ip_lin[15:0] };
+        3'd4: wr_env_hdr_data = protected_mode
+                                ? (wr_operand_32bit ? { 5'd0, fpu_fop, fpu_fcs } : { 16'd0, fpu_fcs })
+                                : (wr_operand_32bit ? { 4'd0, fpu_ip_lin[31:16], 1'b0, fpu_fop }
+                                                    : { 16'd0, fpu_ip_lin[19:16], 1'b0, fpu_fop });
+        3'd5: wr_env_hdr_data = protected_mode
+                                ? (wr_operand_32bit ? fpu_dp : { 16'd0, fpu_dp[15:0] })
+                                : { 16'hFFFF, fpu_dp_lin[15:0] };
+        3'd6: wr_env_hdr_data = protected_mode
+                                ? (wr_operand_32bit ? { 16'hFFFF, fpu_fds } : { 16'd0, fpu_fds })
+                                : (wr_operand_32bit ? { 4'd0, fpu_dp_lin[31:16], 12'd0 }
+                                                    : { 16'd0, fpu_dp_lin[19:16], 12'd0 });
+        // FPU disabled: the all-ones coprocessor bus of the 486SX
+        default: wr_env_hdr_data = 32'hFFFF_FFFF;
+    endcase
+end
+// Register data of the state image (three beats per 80-bit register); the
+// unused code 3 of the sub-beat index selects the all-ones data when the FPU
+// is disabled
+wire [1:0]  wr_env_sub_sel = fpu_enable ? wr_env_sub : 2'd3;
+wire [31:0] wr_env_stk_data =
+    (wr_env_sub_sel == 2'd0) ? fpu_aux_rdata[31:0] :
+    (wr_env_sub_sel == 2'd1) ? fpu_aux_rdata[63:32] :
+    (wr_env_sub_sel == 2'd2) ? { 16'd0, fpu_aux_rdata[79:64] } :
+                               32'hFFFF_FFFF;
+
+always @(posedge clk) begin
+    if(rst_n == 1'b0) begin
+        wr_fpu_beat <= 2'd0; wr_fpu_beat_done <= 1'b0; wr_fpu_multi_active <= 1'b0;
+        wr_fpu_store_data <= 80'd0;
+        wr_fpu_store_addr <= 32'd0; wr_fpu_store_bytes_r <= 4'd0;
+        wr_env_state <= WR_ENV_IDLE; wr_env_is_save <= 1'b0; wr_env_beat_done <= 1'b0;
+        wr_env_addr <= 32'd0; wr_env_beat <= 3'd0; wr_env_reg <= 3'd0;
+        wr_env_sub <= 2'd0; wr_env_post_cnt <= 3'd0;
+        wr_fpu_aux_wr <= 1'b0; wr_fpu_aux_addr <= 4'd0; wr_fpu_aux_wdata <= 80'd0;
+        wr_fpu_clr_seg <= 1'b0;
+    end else begin
+        wr_fpu_aux_wr  <= 1'b0;
+        wr_fpu_clr_seg <= 1'b0;
+
+        if(wr_reset) begin
+            wr_fpu_beat <= 2'd0; wr_fpu_beat_done <= 1'b0; wr_fpu_multi_active <= 1'b0;
+            wr_env_state <= WR_ENV_IDLE; wr_env_beat_done <= 1'b0;
+        end else begin
+            wr_fpu_beat_done <= write_done && wr_fpu_multi_active;
+            wr_env_beat_done <= write_done && wr_env_write_active;
+
+            if(w_load && exe_fpu_store_l) begin
+                wr_fpu_multi_active  <= (exe_fpu_store_bytes_l > 4'd4);
+                wr_fpu_beat          <= 2'd0;
+                wr_fpu_store_data    <= wr_fpu_result80;
+                wr_fpu_store_addr    <= exe_linear;
+                wr_fpu_store_bytes_r <= exe_fpu_store_bytes_l;
+            end else if(write_done && wr_fpu_multi_active) begin
+                if(wr_fpu_beat_last) wr_fpu_multi_active <= 1'b0;
+                else                 wr_fpu_beat <= wr_fpu_beat + 2'd1;
+            end
+
+            if(w_load && exe_fpu_env_store_l) begin
+                wr_env_state    <= WR_ENV_HDR;
+                wr_env_is_save  <= (exe_fpu_esc_l == 3'b101);
+                wr_env_addr     <= exe_linear;
+                wr_env_beat     <= 3'd0;
+                wr_env_reg      <= 3'd0;
+                wr_env_sub      <= 2'd0;
+                wr_env_post_cnt <= 3'd0;
+            end else begin
+                case(wr_env_state)
+                    WR_ENV_HDR: begin
+                        if(write_done) begin
+                            wr_env_addr <= wr_env_addr + (wr_operand_32bit ? 32'd4 : 32'd2);
+                            if(wr_env_beat < 3'd6) begin
+                                wr_env_beat <= wr_env_beat + 3'd1;
+                            end else if(wr_env_is_save) begin
+                                wr_env_reg   <= 3'd0;
+                                wr_env_sub   <= 2'd0;
+                                wr_env_state <= WR_ENV_STK;
+                            end else begin
+                                wr_env_post_cnt <= 3'd0;
+                                wr_env_state    <= WR_ENV_POST;
+                            end
+                        end
+                    end
+                    WR_ENV_STK: begin
+                        if(write_done) begin
+                            wr_env_addr <= wr_env_addr + ((wr_env_sub == 2'd2) ? 32'd2 : 32'd4);
+                            if(wr_env_sub < 2'd2) begin
+                                wr_env_sub <= wr_env_sub + 2'd1;
+                            end else begin
+                                wr_env_sub <= 2'd0;
+                                if(wr_env_reg == 3'd7) begin
+                                    wr_env_post_cnt <= 3'd0;
+                                    wr_env_state    <= WR_ENV_POST;
+                                end else begin
+                                    wr_env_reg <= wr_env_reg + 3'd1;
+                                end
+                            end
+                        end
+                    end
+                    WR_ENV_POST: begin
+                        // With the FPU disabled there is no FPU state to mask
+                        // (FNSTENV) or to re-initialise (FNSAVE): nothing to do
+                        if(~fpu_enable) begin
+                            wr_env_state <= WR_ENV_COMMIT;
+                        end else if(~fpu_issue_ok) begin
+                            // an earlier image write still waits for the FPU (the auxiliary
+                            // write queue is not empty): one image write at a time, whatever
+                            // the FPU clock ratio
+                        end else if(~wr_env_is_save) begin
+                            // FNSTENV masks all 6 exception bits in CW
+                            wr_fpu_aux_wr    <= 1'b1;
+                            wr_fpu_aux_addr  <= 4'd8;
+                            wr_fpu_aux_wdata <= { 64'd0, fpu_cw | 16'h003F };
+                            wr_env_state     <= WR_ENV_COMMIT;
+                        end else begin
+                            // FNSAVE re-initializes the FPU (FNINIT state)
+                            wr_fpu_aux_wr <= 1'b1;
+                            case(wr_env_post_cnt)
+                                3'd0: begin wr_fpu_aux_addr <= 4'd8;  wr_fpu_aux_wdata <= 80'h037F; wr_env_post_cnt <= 3'd1; end
+                                3'd1: begin wr_fpu_aux_addr <= 4'd9;  wr_fpu_aux_wdata <= 80'h0000; wr_env_post_cnt <= 3'd2; end
+                                3'd2: begin wr_fpu_aux_addr <= 4'd10; wr_fpu_aux_wdata <= 80'hFFFF; wr_env_post_cnt <= 3'd3; end
+                                3'd3: begin wr_fpu_aux_addr <= 4'd11; wr_fpu_aux_wdata <= 80'd0;    wr_env_post_cnt <= 3'd4; end
+                                3'd4: begin wr_fpu_aux_addr <= 4'd12; wr_fpu_aux_wdata <= 80'd0;    wr_env_post_cnt <= 3'd5; end
+                                default: begin
+                                    wr_fpu_aux_addr  <= 4'd13;
+                                    wr_fpu_aux_wdata <= 80'd0;
+                                    wr_fpu_clr_seg   <= 1'b1;
+                                    wr_env_state     <= WR_ENV_COMMIT;
+                                end
+                            endcase
+                        end
+                    end
+                    WR_ENV_COMMIT: begin
+                        wr_env_state <= WR_ENV_DONE;
+                    end
+                    WR_ENV_DONE: begin
+                        if(wr_ready) wr_env_state <= WR_ENV_IDLE;
+                    end
+                    default: ;
+                endcase
+            end
+        end
+    end
+end
+
 //------------------------------------------------------------------------------
 
 wire [31:0] wr_descriptor_touch_offset;
@@ -686,6 +978,10 @@ assign write_lock = wr_prefix_group_1_lock;
 assign write_rmw = write_rmw_virtual || write_rmw_system_dword;
 
 assign write_address =
+    (wr_env_write_active)?                      wr_env_addr :
+    (wr_fpu_multi_active)?                      (wr_fpu_store_addr +
+                                                 ((wr_fpu_beat == 2'd0)? 32'd0 :
+                                                  (wr_fpu_beat == 2'd1)? 32'd4 : 32'd8)) :
     (write_string_es_virtual)?                  wr_string_es_linear :
     (write_stack_virtual)?                      wr_push_linear :
     (write_new_stack_virtual)?                  wr_new_push_linear :
@@ -695,14 +991,25 @@ assign write_address =
                                                 wr_linear; //used by write_rmw_system_dword
 
 assign write_data =
+    (wr_env_state == WR_ENV_HDR)? wr_env_hdr_data :
+    (wr_env_state == WR_ENV_STK)? wr_env_stk_data :
+    (wr_fpu_multi_active)?      ( (wr_fpu_beat == 2'd0)? wr_fpu_store_data[31:0] :
+                                  (wr_fpu_beat == 2'd1)? wr_fpu_store_data[63:32] :
+                                                         { 16'd0, wr_fpu_store_data[79:64] } ) :
     (write_stack_virtual || write_string_es_virtual || write_new_stack_virtual)?    result_push :
     (write_system_touch)?                                                           { 24'd0, glob_descriptor[47:41], 1'b1 } :
     (write_system_busy_tss)?                                                        glob_descriptor[63:32] | 32'h00000200 :
     (write_rmw_system_dword || write_system_dword || write_system_word)?            wr_system_dword :
+    (wr_fpu_store)?                                                                wr_fpu_result :
                                                                                     result;
 
 assign write_length =
+    (wr_env_state == WR_ENV_HDR)? (wr_operand_32bit ? 3'd4 : 3'd2) :
+    (wr_env_state == WR_ENV_STK)? ((wr_env_sub == 2'd2) ? 3'd2 : 3'd4) :
+    (wr_fpu_multi_active)?      ((wr_fpu_beat == 2'd2)? 3'd2 : 3'd4) :
     (write_stack_virtual || write_new_stack_virtual)?   wr_push_length :
+    (wr_fpu_m16)?               3'd2 :
+    (wr_fpu_store)?             ((wr_fpu_store_bytes == 4'd10)? 3'd4 : 3'd4) :
     (write_system_touch)?       3'd1 :
     (write_system_busy_tss)?    3'd4 :
     (write_length_word)?        3'd2 :
@@ -716,10 +1023,16 @@ assign write_length =
 
 assign write_do = ~(wr_reset) && ~(write_page_fault) && ~(write_ac_fault) &&
     (write_rmw_virtual || write_virtual || write_stack_virtual || write_new_stack_virtual ||
-     write_string_es_virtual || memory_write_system);
+     write_string_es_virtual || memory_write_system ||
+     (wr_fpu_store && ~fpu_busy && ~wr_fpu_multi_active) || wr_fpu_multi_do || wr_env_do);
 
 
 assign write_for_wr_ready = write_done && ~(write_page_fault) && ~(write_ac_fault);
+
+wire wr_fpu_store_ack = wr_fpu_multi_active ? (wr_fpu_beat_last && write_for_wr_ready)
+                                           : write_for_wr_ready;
+assign wr_fpu_pending = (wr_fpu_store && ~(wr_fpu_store_ack)) ||
+                        (wr_fpu_env_store && (wr_env_state != WR_ENV_DONE));
 
 //------------------------------------------------------------------------------ write io
 
@@ -822,6 +1135,8 @@ write_commands write_commands_inst(
 
     .exe_buffer                    (exe_buffer),                    //input [31:0]
     .exe_buffer_shifted            (exe_buffer_shifted),            //input [463:0]
+    .fpu_enable                    (fpu_enable),                    //input
+    .wr_fpu_result                 (wr_fpu_result),                 //input [31:0]
     
     //global output
     .wr_glob_param_1_set              (wr_glob_param_1_set),            //output
@@ -1178,6 +1493,7 @@ write_debug write_debug_inst(
 write_register write_register_inst(
     .clk                (clk),
     .rst_n              (rst_n),
+    .fpu_enable         (fpu_enable),
     
     //general input
     .glob_descriptor               (glob_descriptor),               //input [63:0]

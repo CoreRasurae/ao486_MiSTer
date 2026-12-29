@@ -66,7 +66,7 @@ localparam CONF_STR =
 	"P1,Audio & Video;",
 	"P1-;",
 	"P1OMN,Aspect ratio,Original,Full Screen,[ARC1],[ARC2];",
-	"P1O4,VSync,60Hz,Variable;",
+	"P1oU,VSync,60Hz,Variable;",           // status bit 62 (was bit 4: the CPU Clock menu took bits 4..6 for its 47MHz entry)
 	"P1O8,16/24bit mode,BGR,RGB;",
 	"P1O9,16bit format,1555,565;",
 	"P1oS,Low-Res,Native,4x;",
@@ -93,8 +93,9 @@ localparam CONF_STR =
 	"P2oP,D0000h-EFFFFh RAM,Off,On;",
 `ifndef DEBUG
 	"H5P2-;",
-	"H5D2D1P2O56,CPU Clock,90MHz,15MHz,30MHz,56MHz;",
+	"H5D2D1P2O46,CPU Clock,90MHz,15MHz,30MHz,56MHz,47MHz;",
 	"H5h0P2O7,Overclock,Off,100Mhz;",
+	"P2oT,80487 FPU,On,Off;",
 	"H5D2P2OF,L1 Cache,On,Off;",
 	"H5D2P2OG,L2 Cache,On,Off;",
 `endif
@@ -154,6 +155,9 @@ wire        ps2_mouse_data_in;
 wire  [1:0] buttons;
 wire [63:0] status;
 
+wire        fpu_enable   = ~status[61];
+wire [2:0]  cpu_clk_sel    = syscfg[7] ? {1'b0, syscfg[1:0]} : status[6:4];
+
 wire [13:0] joystick_0;
 wire [13:0] joystick_1;
 wire [15:0] joystick_l_analog_0;
@@ -187,7 +191,7 @@ hps_io #(.CONF_STR(CONF_STR), .CONF_STR_BRAM(0), .PS2DIV(2000), .PS2WE(1), .WIDE
 	.info_req(mt32_info_req),
 	.info(mt32_info_disp),
 
-	.new_vmode(status[4]),
+	.new_vmode(status[62]),
 	.gamma_bus(gamma_bus),
 
 	.uart_mode(uart1_mode),
@@ -290,7 +294,7 @@ pll_cfg pll_cfg
 	.reconfig_from_pll(reconfig_from_pll)
 );
 
-reg [2:0] clk_req;
+reg [3:0] clk_req; // 0..3 = CPU Clock menu, 4 = Overclock, 5 = the 47 MHz entry, 6..15 unused
 reg l1, l2;
 always @(posedge clk_sys) begin
 	case(status[54:51])
@@ -307,16 +311,16 @@ always @(posedge clk_sys) begin
 		'd11: begin clk_req <= 'd4; l1 <= 1'b0; l2 <= 1'b0; end // ao486 MAX+ (unstable)
 		default: begin
 		// CPU & Cache config
-		clk_req <= {status[7], syscfg[7] ? syscfg[1:0] : status[6:5]};
+		clk_req <= status[7] ? 4'd4 : (cpu_clk_sel == 3'd4 ? 4'd5 : {1'b0, cpu_clk_sel[1:0]});
 		l1 <= syscfg[7] ? syscfg[4] : status[15];
 		l2 <= syscfg[7] ? syscfg[5] : status[16];
 		end
 	endcase
 end
 
-reg [2:0] speed;
+reg [3:0] speed;
 always @(posedge CLK_50M) begin
-	reg [2:0] sp1, sp2;
+	reg [3:0] sp1, sp2;
 
 	sp1 <= clk_req;
 	sp2 <= sp1;
@@ -337,11 +341,17 @@ always @(posedge CLK_50M) begin
 	if(sp2 == sp1) uspeed <= sp2;
 end
 
-(* romstyle = "logic" *) wire [27:0] clk_rate[8]  = '{90000000, 15000000, 30000000, 56250000, 100000000, 100000000, 100000000, 100000000 };
-(* romstyle = "logic" *) wire [17:0] speed_div[8] = '{  'h0505,   'h1e1e,   'h0f0f,   'h0808,   'h20504,   'h20504,   'h20504,   'h20504 };
+(* romstyle = "logic" *) wire [27:0] clk_rate[16]  = '{90000000, 15000000, 30000000, 56250000, 100000000, 47368421, 100000000, 100000000,
+                                         100000000, 100000000, 100000000, 100000000, 100000000, 100000000, 100000000, 100000000 };
+(* romstyle = "logic" *) wire [17:0] speed_div[16] = '{  'h0505,   'h1e1e,   'h0f0f,   'h0808,   'h20504,   'h20a09,   'h20504,   'h20504,
+                                         'h20504,   'h20504,   'h20504,   'h20504,   'h20504,   'h20504,   'h20504,   'h20504 }; // 5: 47.4 MHz (900 MHz VCO / 19 = 10 high + 9 low; bit 17 = odd division, as in the 100 MHz entry)
+
+reg        fpu_half_fast = 1'b1;                 // 90 MHz (the default) -> half
+always @(posedge CLK_50M) fpu_half_fast <= (clk_rate[speed] > 28'd47368421);
+wire       fpu_half_clock = fpu_half_fast;
 
 always @(posedge CLK_50M) begin
-	reg [2:0] old_speed = 0;
+	reg [3:0] old_speed = 0;
 	reg [2:0] state = 0;
 	reg       old_uspeed = 0;
 	reg       old_rst = 0;
@@ -589,9 +599,11 @@ system system
 	.syscfg               (syscfg),
 	.l1_disable           (l1),
 	.l2_disable           (l2),
+	.fpu_enable           (fpu_enable),
+	.fpu_half_clock      (fpu_half_clock),
 
 	.video_ce             (vga_ce),
-	.video_f60            (~status[4] | f60),
+	.video_f60            (~status[62] | f60),
 	.video_blank_n        (vga_de),
 	.video_hsync          (HSync),
 	.video_vsync          (VSync),

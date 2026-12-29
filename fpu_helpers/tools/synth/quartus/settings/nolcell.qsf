@@ -1,0 +1,2 @@
+# ---- default (speed) mapping, no LCELL insertion by synthesis
+set_global_assignment -name AUTO_LCELL_INSERTION OFF

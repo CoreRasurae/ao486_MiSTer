@@ -29,6 +29,10 @@
 module ao486 (
 	input               clk,
 	input               rst_n,
+	input               fpu_enable,
+	// 80487 half clock (CPU clocks above 47 MHz, ao486.sv): the FPU sees every
+	// second core clock edge (fpu_clk_div.v).  0 = the FPU runs on clk.
+	input               fpu_half_clock,
 
 	input               a20_enable,
 	
@@ -86,6 +90,7 @@ wire        rd_seg_ss_fault;
 wire        rd_io_allow_fault;
 wire        rd_ss_esp_from_tss_fault;
 wire        exe_div_exception;
+wire        exe_fpu_exception;
 wire        exe_trigger_gp_fault;
 wire        exe_trigger_ts_fault;
 wire        exe_trigger_ss_fault;
@@ -253,6 +258,7 @@ exception exception_inst(
     .rd_ss_esp_from_tss_fault      (rd_ss_esp_from_tss_fault),      //input
     
     .exe_div_exception             (exe_div_exception),             //input
+    .exe_fpu_exception             (exe_fpu_exception),             //input
     .exe_trigger_gp_fault          (exe_trigger_gp_fault),          //input
     .exe_trigger_ts_fault          (exe_trigger_ts_fault),          //input
     .exe_trigger_ss_fault          (exe_trigger_ss_fault),          //input
@@ -538,9 +544,24 @@ memory memory_inst(
 
 //------------------------------------------------------------------------------
 
+// 80487 clock: clk, or clk / 2 when the FPU cannot follow the core clock
+// (Cyclone V at 90 MHz) - fpu_clk_div.v.  The CPU side never looks at the
+// ratio: the CPU <-> FPU interface is the handshake of fpu_link.v, which
+// registers the requests on fpu_clk.
+wire        fpu_clk;
+
+fpu_clk_div fpu_clk_div_inst(
+    .clk        (clk),
+    .rst_n      (rst_n),
+    .half       (fpu_half_clock),
+    .fpu_clk    (fpu_clk)
+);
+
 pipeline pipeline_inst(
     .clk                (clk),
     .rst_n              (rst_n),
+    .fpu_enable         (fpu_enable),
+    .fpu_clk            (fpu_clk),
     
     //to memory
     .pr_reset                      (pr_reset),                      //output
@@ -637,6 +658,7 @@ pipeline pipeline_inst(
     .exe_load_seg_ss_fault         (exe_load_seg_ss_fault),         //output
     .exe_load_seg_np_fault         (exe_load_seg_np_fault),         //output
     .exe_div_exception             (exe_div_exception),             //output
+    .exe_fpu_exception             (exe_fpu_exception),             //output
     
     //wr exception
     .wr_debug_init                 (wr_debug_init),                 //output

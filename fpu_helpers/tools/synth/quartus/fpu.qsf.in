@@ -1,0 +1,103 @@
+# ---------------------------------------------------------------------------------------------
+# Quartus Prime measurement project of the standalone 80487 FPU (fpu80487, out of context)
+# on the MiSTer DE10-Nano device.  Template: run_quartus.sh renders it into the work
+# directory (@RTL@ = rtl/ao486/fpu, @IO_DELAY@ = the port budget of fpu.sdc, and appends
+# the optional variant settings).
+#
+# The companion of the Vivado measurement protocol (FPU_LUT_reduction.md 48.5): same
+# source list as CoreTCL/scripts/add_ao486_sources.tcl, the clock of the ao486 core
+# (90 MHz), reports ALMs / registers / M10K / MLAB / DSP and the Fmax of the design.
+#
+# This file is Altera-only (Xilinx never reads it); RTL attributes stay dual-platform in
+# rtl/ao486/fpu/fpu_def.v (ramstyle / ram_style, multstyle / use_dsp).
+# ---------------------------------------------------------------------------------------------
+set_global_assignment -name FAMILY "Cyclone V"
+set_global_assignment -name DEVICE 5CSEBA6U23I7
+set_global_assignment -name TOP_LEVEL_ENTITY fpu80487
+set_global_assignment -name ORIGINAL_QUARTUS_VERSION "20.1.1 Lite Edition"
+set_global_assignment -name PROJECT_OUTPUT_DIRECTORY output_files
+set_global_assignment -name MIN_CORE_JUNCTION_TEMP "-40"
+set_global_assignment -name MAX_CORE_JUNCTION_TEMP 100
+set_global_assignment -name TIMEQUEST_MULTICORNER_ANALYSIS OFF
+set_global_assignment -name NUM_PARALLEL_PROCESSORS @NPROC@
+# parallel *synthesis* partitions the design and loses the registered output of the control
+# store (it is then "uninferred due to asynchronous read logic" and becomes 11,000 ALUTs -
+# measured with 12 processors, fine with 4 and 10); the fitter alone uses the processors
+set_global_assignment -name PARALLEL_SYNTHESIS OFF
+set_global_assignment -name SMART_RECOMPILE ON
+set_global_assignment -name SAVE_DISK_SPACE OFF
+
+# as ao486.qsf: Quartus 20.1 does not define this macro itself; it selects the Altera
+# branch of the dual-platform directives of fpu_def.v (ramstyle / multstyle) and keeps
+# the Xilinx-only logic of fpu_core.v out (Vivado compiles the same files without it)
+set_global_assignment -name VERILOG_MACRO "ALTERA_RESERVED_QUARTUS=1"
+
+# the FPU only (fpu_def.v / fpu_entry.v are include files, listed as in rtl/ao486/ao486.qip)
+set_global_assignment -name VERILOG_FILE "@RTL@/fpu_def.v"
+set_global_assignment -name VERILOG_FILE "@RTL@/fpu_seq.v"
+set_global_assignment -name VERILOG_FILE "@RTL@/fpu_core.v"
+set_global_assignment -name VERILOG_FILE "@RTL@/fpu_opfile.v"
+set_global_assignment -name VERILOG_FILE "@RTL@/fpu80487.v"
+set_global_assignment -name SEARCH_PATH "@RTL@"
+set_global_assignment -name SDC_FILE fpu.sdc
+
+# out of context: the FPU is a core-internal block with 530 ports - far more than the
+# device has user I/O.  Virtual pins keep every port in the design and in the timing
+# analysis (the input / output delays of fpu.sdc apply) without occupying I/O banks.
+# ... except the clock: it enters through a real dedicated clock pin of the DE10-Nano
+# (FPGA_CLK1_50), so that the fitter drives the global clock network from a clock
+# control block with a realistic latency.  A virtual clock pin lands in an arbitrary
+# LAB and arrives 1.5 ns late at the RAM columns (measured) - pure flow artefact.
+set_location_assignment PIN_V11 -to clk
+set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to clk
+set_instance_assignment -name VIRTUAL_PIN ON -to rst_n
+set_instance_assignment -name VIRTUAL_PIN ON -to fpu_enable
+set_instance_assignment -name VIRTUAL_PIN ON -to cmd_start
+set_instance_assignment -name VIRTUAL_PIN ON -to "cmd_fop[*]"
+set_instance_assignment -name VIRTUAL_PIN ON -to "cmd_operand[*]"
+set_instance_assignment -name VIRTUAL_PIN ON -to "cmd_ip[*]"
+set_instance_assignment -name VIRTUAL_PIN ON -to "cmd_dp[*]"
+set_instance_assignment -name VIRTUAL_PIN ON -to busy
+set_instance_assignment -name VIRTUAL_PIN ON -to done
+set_instance_assignment -name VIRTUAL_PIN ON -to "result[*]"
+set_instance_assignment -name VIRTUAL_PIN ON -to "status_word[*]"
+set_instance_assignment -name VIRTUAL_PIN ON -to "control_word[*]"
+set_instance_assignment -name VIRTUAL_PIN ON -to "tag_word[*]"
+set_instance_assignment -name VIRTUAL_PIN ON -to "fop_code[*]"
+set_instance_assignment -name VIRTUAL_PIN ON -to "last_ip[*]"
+set_instance_assignment -name VIRTUAL_PIN ON -to "last_dp[*]"
+set_instance_assignment -name VIRTUAL_PIN ON -to irq
+set_instance_assignment -name VIRTUAL_PIN ON -to "aux_addr[*]"
+set_instance_assignment -name VIRTUAL_PIN ON -to aux_wr
+set_instance_assignment -name VIRTUAL_PIN ON -to "aux_wdata[*]"
+set_instance_assignment -name VIRTUAL_PIN ON -to "aux_rdata[*]"
+
+# ---- Analysis & Synthesis and Fitter settings of the core project (ao486.qsf), so that
+# the standalone numbers compare with the mapping the FPU gets inside the core -----------
+set_global_assignment -name OPTIMIZATION_MODE "HIGH PERFORMANCE EFFORT"
+set_global_assignment -name OPTIMIZATION_TECHNIQUE SPEED
+set_global_assignment -name ALLOW_POWER_UP_DONT_CARE ON
+set_global_assignment -name QII_AUTO_PACKED_REGISTERS "SPARSE AUTO"
+set_global_assignment -name ROUTER_LCELL_INSERTION_AND_LOGIC_DUPLICATION ON
+set_global_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC ON
+set_global_assignment -name PHYSICAL_SYNTHESIS_EFFORT EXTRA
+set_global_assignment -name PHYSICAL_SYNTHESIS_REGISTER_DUPLICATION ON
+set_global_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING ON
+set_global_assignment -name MUX_RESTRUCTURE ON
+set_global_assignment -name REMOVE_REDUNDANT_LOGIC_CELLS ON
+set_global_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC_FOR_AREA ON
+set_global_assignment -name ADV_NETLIST_OPT_SYNTH_WYSIWYG_REMAP ON
+set_global_assignment -name SYNTH_GATED_CLOCK_CONVERSION ON
+set_global_assignment -name PRE_MAPPING_RESYNTHESIS ON
+set_global_assignment -name ROUTER_CLOCKING_TOPOLOGY_ANALYSIS ON
+set_global_assignment -name ECO_OPTIMIZE_TIMING ON
+set_global_assignment -name PERIPHERY_TO_CORE_PLACEMENT_AND_ROUTING_OPTIMIZATION ON
+set_global_assignment -name PHYSICAL_SYNTHESIS_ASYNCHRONOUS_SIGNAL_PIPELINING ON
+set_global_assignment -name ALM_REGISTER_PACKING_EFFORT LOW
+set_global_assignment -name OPTIMIZE_POWER_DURING_SYNTHESIS OFF
+set_global_assignment -name OPTIMIZE_POWER_DURING_FITTING OFF
+set_global_assignment -name ROUTER_REGISTER_DUPLICATION ON
+set_global_assignment -name FITTER_AGGRESSIVE_ROUTABILITY_OPTIMIZATION ALWAYS
+set_global_assignment -name FINAL_PLACEMENT_OPTIMIZATION ALWAYS
+set_global_assignment -name FITTER_EFFORT "STANDARD FIT"
+set_global_assignment -name SEED @SEED@

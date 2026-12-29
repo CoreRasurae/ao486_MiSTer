@@ -8,6 +8,8 @@ module system
 
 	input         l1_disable,
 	input         l2_disable,
+	input         fpu_enable,
+	input         fpu_half_clock,	// 80487 on clk_sys / 2 (the CPU clock menu above 47 MHz, ao486.sv)
 
 	output [1:0]  fdd_request,
 	output [2:0]  ide0_request,
@@ -338,6 +340,8 @@ ao486 ao486
 	.rst_n             (~reset),
 
 	.cache_disable     (l1_disable),
+	.fpu_enable        (fpu_enable),
+	.fpu_half_clock    (fpu_half_clock),
 
 	.avm_address       (mem_address),
 	.avm_writedata     (mem_writedata),

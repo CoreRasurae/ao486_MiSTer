@@ -1,0 +1,10 @@
+%define TR0     0x2300
+%define TR1     0x2310
+%define TR2     0x2320
+%define TR3     0x2330
+%define TR4     0x2340
+%define TR5     0x2350
+%define TR6     0x2360
+%define TR7     0x2370
+%define TR8     0x2380
+%define TR9     0x2390

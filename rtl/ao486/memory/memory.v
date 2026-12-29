@@ -326,7 +326,7 @@ wire            tlbcode_cache_disable;
 
 //------------------------------------------------------------------------------
 
-wire [27:2]     snoop_addr;
+wire [29:0]     snoop_addr;
 wire [31:0]     snoop_data;
 wire  [3:0]     snoop_be;
 wire            snoop_we;

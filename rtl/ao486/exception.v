@@ -44,6 +44,7 @@ module exception(
     input               rd_ss_esp_from_tss_fault, 
     
     input               exe_div_exception,
+    input               exe_fpu_exception,
     input               exe_trigger_gp_fault,
     input               exe_trigger_ts_fault,
     input               exe_trigger_ss_fault,
@@ -210,7 +211,7 @@ assign active_dec = (dec_gp_fault || dec_ud_fault || dec_pf_fault) &&
 assign active_rd  = (rd_seg_gp_fault || rd_descriptor_gp_fault || rd_seg_ss_fault || rd_io_allow_fault ||
                      rd_ss_esp_from_tss_fault || read_ac_fault || read_page_fault) &&
                     rd_is_front  && ~(exc_init);
-assign active_exe = (exe_div_exception || exe_trigger_gp_fault || exe_trigger_ts_fault || exe_trigger_ss_fault ||
+assign active_exe = (exe_div_exception || exe_fpu_exception || exe_trigger_gp_fault || exe_trigger_ts_fault || exe_trigger_ss_fault ||
                      exe_trigger_np_fault || exe_trigger_nm_fault || exe_trigger_db_fault || exe_trigger_pf_fault ||
                      exe_bound_fault || exe_load_seg_gp_fault || exe_load_seg_ss_fault || exe_load_seg_np_fault) &&
                     exe_is_front && ~(exc_init);
@@ -237,6 +238,7 @@ always @(posedge clk) begin
     else if(active_wr && wr_int)                    exc_vector_full <= { 1'b0, wr_int_vector };
     
     else if(active_exe && exe_div_exception)        exc_vector_full <= { 1'b1, `EXCEPTION_DE };
+    else if(active_exe && exe_fpu_exception)         exc_vector_full <= { 1'b0, `EXCEPTION_FPU };
     else if(active_exe && exe_trigger_gp_fault)     exc_vector_full <= { 1'b1, `EXCEPTION_GP };
     else if(active_exe && exe_trigger_ts_fault)     exc_vector_full <= { 1'b1, `EXCEPTION_TS };
     else if(active_exe && exe_trigger_ss_fault)     exc_vector_full <= { 1'b1, `EXCEPTION_SS };

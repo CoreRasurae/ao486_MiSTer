@@ -554,7 +554,11 @@ assign gs_to_reg =
 assign ldtr_cache_to_reg =
     (cond_242 && cond_243)? (         glob_descriptor) :
     ldtr_cache;
+// FSTSW AX (DF E0): EAX[15:0] <- 80487 result port.  Runs with the FPU
+// disabled as well: the 486SX loads the all-ones coprocessor bus (FFFFh)
 assign eax_to_reg =
+    (wr_cmd == `CMD_fpu && wr_decoder[15:8] == 8'hE0 && wr_decoder[2:0] == 3'b111)?
+        ( { eax[31:16], wr_fpu_result[15:0] }) :
     (cond_66)? ( { eax[31:16], result[15:0] }) :
     (cond_100)? ( (wr_is_8bit || wr_operand_16bit)? { eax[31:16], result[15:0] } : result) :
     (cond_129 && ~cond_5)? ( (wr_is_8bit)? { eax[31:8], result2[7:0] } : (wr_operand_16bit)? { eax[31:16], result2[15:0] } : result2) :
@@ -563,7 +567,7 @@ assign eax_to_reg =
     (cond_152 && cond_33)? ( (wr_is_8bit)? { eax[31:8], result2[7:0] } : (wr_operand_16bit)? { eax[31:16], result2[15:0] } : result2) :
     (cond_155)? ( (wr_operand_16bit)? { eax[31:16], result2[15:0] } : result2) :
     (cond_164 && cond_165)? ( 32'd1) :
-    (cond_164 && cond_166)? ( `CPUID_MODEL_FAMILY_STEPPING) :
+    (cond_164 && cond_166)? ( fpu_enable ? `CPUID_486DX_MODEL_FAMILY_STEPPING : `CPUID_MODEL_FAMILY_STEPPING) :
     (cond_164 && cond_275)? ( 32'd0) :
     (cond_167 && cond_168)? ( (wr_is_8bit)? { eax[31:8], result2[7:0] } : (wr_operand_16bit)? { eax[31:16], result2[15:0] } : result2) :
     (cond_213)? ( { eax[31:16], sflag, zflag, 1'b0, aflag, 1'b0, pflag, 1'b1, cflag, eax[7:0] }) :
@@ -661,7 +665,7 @@ assign edx_to_reg =
     (cond_133 && cond_134 && cond_101)? ( (wr_operand_16bit)? { edx[31:16], result[31:16] } : result2) :
     (cond_142 && cond_134 && cond_101)? ( (wr_operand_16bit)? { edx[31:16], result[31:16] } : result2) :
     (cond_164 && cond_165)? ( "Ieni") :
-    (cond_164 && cond_166)? ( 32'd0) :
+    (cond_164 && cond_166)? ( fpu_enable ? `CPUID_FEAT_FPU : 32'd0) :
     (cond_164 && cond_275)? ( 32'd0) :
     (cond_215 && cond_83)? ( {32{eax[31]}}) :
     (cond_215 && ~cond_83)? ( { edx[31:16], {16{eax[15]}} }) :

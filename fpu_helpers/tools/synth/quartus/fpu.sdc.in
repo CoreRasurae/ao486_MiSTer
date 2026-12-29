@@ -1,0 +1,33 @@
+# ---------------------------------------------------------------------------------------------
+# Standalone 80487 FPU, out of context, on the clock of the ao486 core: 90 MHz.
+#
+# Every port of fpu80487 is internal to the core (CPU pipeline registers on both sides),
+# so the port budget is a parameter of the measurement: run_quartus.sh substitutes
+# @IO_DELAY@ (0 = the internal register-to-register paths only, as in the Vivado
+# protocol of FPU_LUT_reduction.md 48.5; e.g. 2.0 = 2 ns of CPU logic on each side).
+# ---------------------------------------------------------------------------------------------
+create_clock -name clk_sys -period @PERIOD@ [get_ports clk]
+@PLL@derive_clock_uncertainty
+
+set fpu_inputs  [remove_from_collection [all_inputs] [get_ports clk]]
+set fpu_outputs [all_outputs]
+
+set_input_delay  -clock clk_sys -max -add_delay @IO_DELAY@ $fpu_inputs
+set_output_delay -clock clk_sys -max -add_delay @IO_DELAY@ $fpu_outputs
+
+# minimum delays (hold): the ports are CPU registers next door, valid shortly after
+# the edge; 0 ns would report hold violations that cannot exist inside the core
+# (-max only above: with -add_delay the analyzer keeps the most restrictive of several
+# values, so a line without -max would also set the minimum to 0)
+# the CPU-side registers launch on the same global clock network as the FPU captures
+# (the FPU's registers see that clock 3.9..5.4 ns after the pin, measured): the minimum
+# input delay of the out-of-context flow is that latency plus a register's tco, not 0.5 ns
+set_input_delay  -clock clk_sys -min -add_delay 5.000 $fpu_inputs
+set_output_delay -clock clk_sys -min -add_delay 0.000 $fpu_outputs
+
+# ---- 80487 half clock (only with the `half` variant, as in ao486.sdc) ---------------------
+@HALF@
+
+# the OSD settings of the FPU are sampled at reset (ao486.sdc false-paths the enable
+# inside the core); they are not timed data paths
+set_false_path -from [get_ports {fpu_enable half}]
